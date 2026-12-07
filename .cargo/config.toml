@@ -1,3 +1,8 @@
 # Keystone's bundled CMake files predate CMake 4's removal of compatibility with < 3.5.
 [env]
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+
+# The `warp` git dependency (sonda-symbols) pulls another git repo for an optional build
+# dependency; libgit2 can't read some known_hosts files, the git CLI can.
+[net]
+git-fetch-with-cli = true

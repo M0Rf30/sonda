@@ -94,6 +94,11 @@ impl Arg {
 impl Arg {
     /// Parses one argument: `0x..`/decimal integer (negative wraps), `"quoted string"` (C escapes,
     /// NUL-terminated), `buf:N` (zeroed buffer) or `hex:deadbeef` (raw bytes).
+    /// A comma-separated argument list (commas inside quotes stay), as `call_text` takes it.
+    pub fn parse_list(text: &str) -> Result<Vec<Self>> {
+        split_args(text).into_iter().map(Arg::parse).collect()
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let t = text.trim();
         let bad = |m: &str| Error::Arg(format!("{m}: {t}"));
@@ -676,7 +681,7 @@ impl Emulator {
     /// [`call`](Self::call) with arguments written as text: a comma list of [`Arg::parse`] items,
     /// e.g. `"\"alice\", \"ABCD-1234\", buf:64, 0x10"`.
     pub fn call_text(&mut self, func: u64, args: &str) -> Result<Run> {
-        let args = split_args(args).into_iter().map(Arg::parse).collect::<Result<Vec<_>>>()?;
+        let args = Arg::parse_list(args)?;
         self.call(func, &args)
     }
 

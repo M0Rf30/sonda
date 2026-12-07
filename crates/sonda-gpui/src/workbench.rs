@@ -2,7 +2,7 @@
 //! Kuna's line mappings linked both ways, status bar. Functions and listing come from sonda-core,
 //! pseudocode from Kuna run in the background (sonda-decomp).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gpui::{
     AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render,
@@ -12,10 +12,11 @@ use gpui::{
 use sonda_core::{Analysis, Binary, EdgeKind, Function, FunctionKind};
 
 use sonda_decomp::{Decompiled, Kuna, Pseudocode};
+use sonda_symbols::{SymbolSource, Symbols};
 use crate::syntax::{self, Role, Spans};
 use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
 
-actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, Quit]);
+actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, Quit]);
 
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
@@ -27,6 +28,8 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("a", Assemble, Some("Workbench")),
         KeyBinding::new("ctrl-s", Save, Some("Workbench")),
         KeyBinding::new("space", ToggleGraph, Some("Workbench")),
+        KeyBinding::new("ctrl-shift-w", ExportWarp, Some("Workbench")),
+        KeyBinding::new("m", ToggleMatch, Some("Workbench")),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
 }
@@ -53,6 +56,13 @@ pub struct Workbench {
     /// Arguments for `E` in `Arg::parse` syntax; empty means empty buffers.
     args: String,
     prompt: Option<Prompt>,
+    /// Names from symbols and signatures, applied over sonda's own.
+    names: BTreeMap<u64, String>,
+    /// Where each name in `names` came from.
+    name_sources: HashMap<u64, SymbolSource>,
+    symbols: SymState,
+    /// The Match tab: the C source being matched against the current function.
+    matching: Option<Matching>,
     /// Result of the last save, shown in the status bar.
     saved: Option<String>,
     emu: Emu,
@@ -86,6 +96,126 @@ impl Decomp {
             Decomp::Failed { version, .. } => format!("{version} · failed").into(),
         }
     }
+}
+
+/// Symbol discovery: debug info (own symtab, /usr/lib/debug, debuginfod), then WARP files.
+enum SymState {
+    Looking,
+    Found(String),
+    None,
+    Failed(String),
+}
+
+/// Matching decompilation of one function: the user edits `source` in any editor; sonda
+/// recompiles on save, diffs with objdiff and checks equivalence by emulation.
+struct Matching {
+    func: u64,
+    name: String,
+    source: std::path::PathBuf,
+    /// Modification time of `source` when it was last compiled.
+    seen: Option<std::time::SystemTime>,
+    state: MatchState,
+}
+
+enum MatchState {
+    Compiling,
+    Done(Box<MatchResult>),
+    Failed(String),
+}
+
+/// One equivalence run: arguments as typed, whether both sides agree, both return values.
+struct EquivRun {
+    args: String,
+    agrees: bool,
+    original: u64,
+    yours: u64,
+}
+
+struct MatchResult {
+    report: sonda_match::Report,
+    /// Equivalence runs: inputs as typed, whether both sides agree, both return values.
+    equiv: Option<Result<Vec<EquivRun>, String>>,
+}
+
+/// Compiles `source`, diffs `name` against the function at `addr` of `path`, and, when
+/// `args` is set, runs both on those arguments.
+fn run_match(path: &std::path::Path, addr: u64, name: &str, source: &std::path::Path, args: &str, names: &BTreeMap<u64, String>) -> Result<MatchResult, String> {
+    let bin = Binary::open(path).map_err(|e| e.to_string())?;
+    let analysis = Analysis::rerun(&bin, &Analysis::run(&bin), names);
+    let target = sonda_match::Target::from_analysis(&bin, &analysis, addr, name).map_err(|e| e.to_string())?;
+    let c = std::fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let obj = sonda_match::compile(&c, &sonda_match::CompileOpts::for_func(name)).map_err(|e| e.to_string())?;
+    let report = sonda_match::diff(target.object(), &obj, name).map_err(|e| e.to_string())?;
+    let equiv = (!args.is_empty()).then(|| {
+        let input = sonda_emu::Arg::parse_list(args).map_err(|e| e.to_string())?;
+        let all: BTreeMap<u64, String> = analysis.names.iter().map(|(a, n)| (*a, n.clone())).collect();
+        let rows = sonda_match::equivalent_with_names(&bin, addr, &obj, name, &[input], &all).map_err(|e| e.to_string())?;
+        Ok(rows
+            .iter()
+            .map(|r| EquivRun { args: args.to_owned(), agrees: r.agrees(), original: r.orig_ret, yours: r.cand_ret })
+            .collect())
+    });
+    Ok(MatchResult { report, equiv })
+}
+
+/// Kuna names functions `sub_<hex>`; replaces each whole-word one `name_of` knows.
+fn rename_subs<'a>(line: &str, name_of: impl Fn(u64) -> Option<&'a str>) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("sub_") {
+        let boundary = !rest[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        let digits = &rest[at + 4..];
+        let hex_len = digits.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(digits.len());
+        let word = &rest[at..at + 4 + hex_len];
+        let name = boundary
+            .then(|| u64::from_str_radix(&digits[..hex_len], 16).ok())
+            .flatten()
+            .and_then(&name_of);
+        out.push_str(&rest[..at]);
+        out.push_str(name.unwrap_or(word));
+        rest = &rest[at + 4 + hex_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where sonda looks for `.warp` signature files.
+fn signature_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+        .unwrap_or_default();
+    base.join("sonda/signatures")
+}
+
+/// Names for `path`: real symbols if any source has them, else WARP matches.
+fn find_symbols(path: &std::path::Path) -> Result<Option<(Symbols, String)>, String> {
+    let bin = Binary::open(path).map_err(|e| e.to_string())?;
+    let debug = sonda_symbols::lookup(path, &bin.data);
+    if let Ok(Some(s)) = debug {
+        let what = match s.functions.values().next().map(|f| &f.source) {
+            Some(SymbolSource::Binary) => "symtab".to_owned(),
+            Some(SymbolSource::LocalDebug) => "local debug info".to_owned(),
+            Some(SymbolSource::Debuginfod(url)) => format!("debuginfod {url}"),
+            _ => "symbols".to_owned(),
+        };
+        return Ok(Some((s, what)));
+    }
+    let analysis = Analysis::run(&bin);
+    let mut found = Symbols { functions: Default::default() };
+    let mut files = 0;
+    for entry in std::fs::read_dir(signature_dir()).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "warp")
+            && let Ok(db) = sonda_symbols::signatures::SignatureDb::open(&entry.path())
+        {
+            files += 1;
+            found.functions.extend(db.identify(&bin, &analysis).functions);
+        }
+    }
+    if !found.is_empty() {
+        return Ok(Some((found, format!("WARP ({files} files)"))));
+    }
+    debug.map(|_| None).map_err(|e| e.to_string())
 }
 
 /// Name colours: functions and labels, imports.
@@ -201,6 +331,10 @@ impl Workbench {
             emu: Emu::Idle,
             args: String::new(),
             prompt: None,
+            names: BTreeMap::new(),
+            name_sources: HashMap::new(),
+            symbols: SymState::Looking,
+            matching: None,
             saved: None,
             rows: Vec::new(),
             listing_scroll: UniformListScrollHandle::new(),
@@ -211,6 +345,7 @@ impl Workbench {
             focus,
         };
         this.decompile(cx);
+        this.find_symbols(cx);
         this.open_function(current);
         this
     }
@@ -229,6 +364,214 @@ impl Workbench {
         })
         .detach();
         self.decomp = Decomp::Running { version };
+    }
+
+    fn find_symbols(&mut self, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { find_symbols(&path) }).await;
+            this.update(cx, |w, cx| {
+                w.symbols = match result {
+                    Ok(Some((syms, what))) => {
+                        let n = w.apply_symbols(&syms);
+                        SymState::Found(format!("{n} names from {what}"))
+                    }
+                    Ok(None) => SymState::None,
+                    Err(e) => SymState::Failed(e),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Applies symbol names that differ from sonda's and re-analyses; returns how many changed.
+    fn apply_symbols(&mut self, syms: &Symbols) -> usize {
+        let mut n = 0;
+        for (addr, sym) in &syms.functions {
+            if self.analysis.function_at(*addr).is_some_and(|f| f.kind != FunctionKind::Code) {
+                continue;
+            }
+            if self.analysis.names.get(addr) != Some(&sym.name) {
+                n += 1;
+            }
+            self.names.insert(*addr, sym.name.clone());
+            self.name_sources.insert(*addr, sym.source.clone());
+        }
+        let func = self.function().addr;
+        self.analysis = Analysis::rerun(&self.bin, &self.analysis, &self.names);
+        self.roles = roles(&self.analysis);
+        self.current = self.analysis.functions.iter().position(|f| f.addr == func).unwrap_or(0);
+        self.rows = self.build_rows();
+        self.layout = graph_layout(self.function());
+        n
+    }
+
+    /// Ctrl-Shift-W: signatures of every named function to `<signature dir>/<file>.warp`.
+    fn export_warp(&mut self) {
+        let named = Symbols {
+            functions: self
+                .analysis
+                .functions
+                .iter()
+                .filter(|f| f.kind == FunctionKind::Code && !f.name.starts_with("sub_"))
+                .map(|f| {
+                    let sym = sonda_symbols::Sym { name: f.name.clone(), size: f.size, prototype: None, source: SymbolSource::User };
+                    (f.addr, sym)
+                })
+                .collect(),
+        };
+        let out = signature_dir().join(format!("{}.warp", self.bin.name));
+        let result = sonda_symbols::signatures::write(&self.bin, &self.analysis, &named)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                std::fs::create_dir_all(signature_dir()).map_err(|e| e.to_string())?;
+                std::fs::write(&out, bytes).map_err(|e| e.to_string())
+            });
+        self.saved = Some(match result {
+            Ok(()) => format!("{} signatures → {}", named.functions.len(), out.display()),
+            Err(e) => format!("WARP export failed: {e}"),
+        });
+    }
+
+    /// M: opens the Match tab for the current function, creating its source from Kuna's
+    /// pseudocode on first use, and starts watching it.
+    fn toggle_match(&mut self, cx: &mut Context<Self>) {
+        if self.matching.take().is_some() {
+            return;
+        }
+        let f = self.function();
+        let (func, name) = (f.addr, f.name.clone());
+        let mut dir = self.path.clone().into_os_string();
+        dir.push(".sonda");
+        let source = std::path::PathBuf::from(dir).join("match").join(format!("{name}.c"));
+        if !source.exists() {
+            let body = self.pseudocode().map_or_else(String::new, |p| p.code.lines().map(|l| self.rename_kuna(l) + "\n").collect());
+            let text = format!(
+                "// Matching source for {name} at 0x{func:x}. Edit and save: sonda recompiles and diffs.\n\
+                 // Define `{name}` here; other functions may stay as declarations.\n\n{body}\n"
+            );
+            let written = std::fs::create_dir_all(source.parent().unwrap_or(&source)).and_then(|()| std::fs::write(&source, text));
+            if let Err(e) = written {
+                self.matching = Some(Matching { func, name, source, seen: None, state: MatchState::Failed(e.to_string()) });
+                return;
+            }
+        }
+        self.matching = Some(Matching { func, name, source, seen: None, state: MatchState::Compiling });
+        // Poll the file once a second while the tab is open.
+        cx.spawn(async move |this, cx| {
+            loop {
+                let job = this
+                    .update(cx, |w, _| {
+                        let m = w.matching.as_mut().filter(|m| m.func == func)?;
+                        let mtime = std::fs::metadata(&m.source).and_then(|md| md.modified()).ok();
+                        if mtime == m.seen {
+                            return Some(None);
+                        }
+                        m.seen = mtime;
+                        m.state = MatchState::Compiling;
+                        Some(Some((w.work_path.clone(), m.name.clone(), m.source.clone(), w.args.clone(), w.names.clone())))
+                    })
+                    .ok()
+                    .flatten();
+                let Some(job) = job else { break };
+                if let Some((path, name, source, args, names)) = job {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { run_match(&path, func, &name, &source, &args, &names) })
+                        .await;
+                    let alive = this
+                        .update(cx, |w, cx| {
+                            if let Some(m) = w.matching.as_mut().filter(|m| m.func == func) {
+                                m.state = match result {
+                                    Ok(r) => MatchState::Done(Box::new(r)),
+                                    Err(e) => MatchState::Failed(e),
+                                };
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
+    }
+
+    fn rename_kuna(&self, line: &str) -> String {
+        rename_subs(line, |a| self.analysis.function_at(a).map(|f| f.name.as_str()))
+    }
+
+    fn match_view(&self, m: &Matching, t: &Theme) -> AnyElement {
+        let head = div()
+            .flex_none()
+            .px(px(mt::SPACE_3))
+            .py(px(mt::SPACE_2))
+            .border_b_1()
+            .border_color(t.border)
+            .text_size(px(mt::TEXT_XS))
+            .text_color(t.muted)
+            .child(format!("{}  (edit in any editor; recompiles on save)", m.source.display()));
+        let body = match &m.state {
+            MatchState::Compiling => div().p(px(mt::SPACE_3)).child("Compiling and diffing…"),
+            MatchState::Failed(e) => div().p(px(mt::SPACE_3)).mono().text_size(px(mt::TEXT_XS)).text_color(t.danger).child(e.clone()),
+            MatchState::Done(r) => {
+                let pct = r.report.percent;
+                let summary = div()
+                    .px(px(mt::SPACE_3))
+                    .py(px(mt::SPACE_2))
+                    .flex()
+                    .gap(px(mt::SPACE_4))
+                    .child(div().text_color(if pct >= 100.0 { t.success } else { t.fg }).font_weight(weight::STRONG).child(format!("{pct:.1}% match")))
+                    .children(r.equiv.as_ref().map(|e| match e {
+                        Ok(rows) => {
+                            let ok = rows.iter().all(|r| r.agrees);
+                            let detail: Vec<String> = rows
+                                .iter()
+                                .map(|r| format!("({}) original 0x{:x}, yours 0x{:x}", r.args, r.original, r.yours))
+                                .collect();
+                            div().text_color(if ok { t.success } else { t.danger }).child(format!(
+                                "{} by emulation: {}",
+                                if ok { "equivalent" } else { "differs" },
+                                detail.join("; ")
+                            ))
+                        }
+                        Err(e) => div().text_color(t.danger).child(format!("emulation: {e}")),
+                    }))
+                    .children(r.equiv.is_none().then(|| div().text_color(t.muted).child("Shift E sets arguments for an equivalence run")));
+                let rows = r.report.rows.iter().map(|row| {
+                    use sonda_match::RowKind;
+                    let color = match row.kind {
+                        RowKind::Match => t.syn_text,
+                        RowKind::Replace | RowKind::ArgMismatch => t.warn,
+                        RowKind::Insert => t.success,
+                        RowKind::Delete => t.danger,
+                    };
+                    let cell = |s: &Option<String>| div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(s.clone().unwrap_or_default());
+                    div().h(px(mt::ROW_CODE)).flex().gap(px(mt::SPACE_3)).px(px(mt::SPACE_3)).text_color(color).child(cell(&row.left)).child(cell(&row.right))
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(summary)
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(mt::SPACE_3))
+                            .px(px(mt::SPACE_3))
+                            .text_size(px(mt::TEXT_XS))
+                            .text_color(t.muted)
+                            .child(div().flex_1().child("original"))
+                            .child(div().flex_1().child("your build")),
+                    )
+                    .child(div().mono().text_size(px(mt::CODE)).line_height(px(mt::ROW_CODE)).children(rows))
+            }
+        };
+        div().id("match").flex_1().overflow_y_scroll().flex().flex_col().child(head).child(body).into_any_element()
     }
 
     fn emulate_current(&mut self, cx: &mut Context<Self>) {
@@ -334,7 +677,7 @@ impl Workbench {
         self.bin.save(&scratch).map_err(|e| e.to_string())?;
         self.work_path = scratch;
         let func = self.function().addr;
-        self.analysis = Analysis::rerun(&self.bin, &self.analysis);
+        self.analysis = Analysis::rerun(&self.bin, &self.analysis, &self.names);
         self.roles = roles(&self.analysis);
         self.current = self.analysis.functions.iter().position(|f| f.addr == func).unwrap_or(0);
         self.rows = self.build_rows();
@@ -625,7 +968,12 @@ impl Workbench {
                             .children(match f.kind {
                                 FunctionKind::Import => Some(badge(t, "IMP", t.syn_import)),
                                 FunctionKind::Thunk => Some(badge(t, "THUNK", t.muted)),
-                                FunctionKind::Code => None,
+                                FunctionKind::Code => match self.name_sources.get(&f.addr) {
+                                    Some(SymbolSource::Warp(_)) => Some(badge(t, "WARP", t.accent_fg)),
+                                    Some(SymbolSource::Debuginfod(_) | SymbolSource::LocalDebug) => Some(badge(t, "DBG", t.success)),
+                                    Some(SymbolSource::User) => Some(badge(t, "USER", t.fg_2)),
+                                    Some(SymbolSource::Binary) | None => None,
+                                },
                             })
                             .child(
                                 div()
@@ -974,7 +1322,11 @@ impl Workbench {
                                 .text_color(if linked { t.fg_2 } else { t.meta })
                                 .child(format!("{n}")),
                         )
-                        .child(styled(line.to_owned(), syntax::pseudocode(line, &symbol), t))
+                        .child({
+                            let line = self.rename_kuna(line);
+                            let spans = syntax::pseudocode(&line, &symbol);
+                            styled(line, spans, t)
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if mapped {
                                 this.select_line(n);
@@ -1013,8 +1365,11 @@ impl Workbench {
             .flex()
             .flex_col()
             .bg(t.panel)
-            .child(panel_header(t, &["Pseudocode"], Some(header_right.into_any_element())))
-            .child(body)
+            .child(panel_header_at(t, &["Pseudocode", "Match"], usize::from(self.matching.is_some()), Some(header_right.into_any_element())))
+            .child(match &self.matching {
+                Some(m) => self.match_view(m, t),
+                None => body,
+            })
     }
 
     fn status_bar(&self, t: &Theme) -> impl IntoElement {
@@ -1054,6 +1409,12 @@ impl Workbench {
                 div().text_color(t.warn).child(format!("{n} patch{}", if n == 1 { "" } else { "es" }))
             }))
             .children(self.saved.clone().map(|s| div().child(s)))
+            .child(div().child(match &self.symbols {
+                SymState::Looking => "symbols: looking…".to_owned(),
+                SymState::Found(s) => s.clone(),
+                SymState::None => "no symbols found".to_owned(),
+                SymState::Failed(e) => format!("symbols: {e}"),
+            }))
             .child(div().flex_1())
             .child(
                 div()
@@ -1124,6 +1485,14 @@ impl Render for Workbench {
                 this.graph = !this.graph;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleMatch, _, cx| {
+                this.toggle_match(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ExportWarp, _, cx| {
+                this.export_warp();
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &Save, _, cx| {
                 this.save_patched();
                 cx.notify();
@@ -1147,5 +1516,22 @@ impl Render for Workbench {
                     .child(self.pseudocode_panel(&t, cx)),
             )
             .child(self.status_bar(&t))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rename_subs;
+
+    #[test]
+    fn renames_whole_word_sub_names_only() {
+        let names = |a: u64| match a {
+            0x1380 => Some("verify"),
+            0x1400 => Some("decrypt"),
+            _ => None,
+        };
+        assert_eq!(rename_subs("v1 = sub_1380(argv[1],sub_1400);", names), "v1 = verify(argv[1],decrypt);");
+        // Unknown address, part of a longer identifier, or not hex: left alone.
+        assert_eq!(rename_subs("sub_9999(); my_sub_1380; sub_1380x; sub_", names), "sub_9999(); my_sub_1380; sub_1380x; sub_");
     }
 }

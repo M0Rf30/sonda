@@ -81,7 +81,7 @@ fn rerun_keeps_functions_a_patch_orphans() {
     let insns = before.function("sub_1380").unwrap().insns[..2].to_vec();
     bin.patch_insns(&insns, &[0x31, 0xc0, 0xc3]).unwrap();
     assert!(Analysis::run(&bin).function("sub_1280").is_none());
-    let after = Analysis::rerun(&bin, &before);
+    let after = Analysis::rerun(&bin, &before, &Default::default());
     let names = |a: &Analysis| a.functions.iter().map(|f| (f.addr, f.name.clone(), f.size)).collect::<Vec<_>>();
     assert_eq!(names(&after), names(&before));
 }

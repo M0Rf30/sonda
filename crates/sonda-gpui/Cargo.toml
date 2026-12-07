@@ -11,6 +11,8 @@ sonda-core = { path = "../sonda-core" }
 sonda-decomp = { path = "../sonda-decomp" }
 sonda-emu = { path = "../sonda-emu" }
 sonda-asm = { path = "../sonda-asm" }
+sonda-symbols = { path = "../sonda-symbols" }
+sonda-match = { path = "../sonda-match" }
 gpui.workspace = true
 gpui_platform.workspace = true
 serde.workspace = true

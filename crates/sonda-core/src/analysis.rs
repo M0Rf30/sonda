@@ -93,22 +93,24 @@ pub struct Analysis {
 
 impl Analysis {
     pub fn run(bin: &Binary) -> Self {
-        Self::run_seeded(bin, &[])
+        Self::run_seeded(bin, &[], &BTreeMap::new())
     }
 
-    /// Re-analyses `bin` (after a patch), keeping every code function `previous` knew: code
-    /// that a patch made unreachable is still code.
-    pub fn rerun(bin: &Binary, previous: &Analysis) -> Self {
+    /// Re-analyses `bin` (after a patch, or with new names), keeping every code function
+    /// `previous` knew: code that a patch made unreachable is still code. `names` replace
+    /// sonda's own names (symbols from debug info, signatures, the user) and add functions
+    /// at addresses analysis hadn't found.
+    pub fn rerun(bin: &Binary, previous: &Analysis, names: &BTreeMap<u64, String>) -> Self {
         let seeds: Vec<(u64, String)> = previous
             .functions
             .iter()
             .filter(|f| f.kind == FunctionKind::Code)
             .map(|f| (f.addr, f.name.clone()))
             .collect();
-        Self::run_seeded(bin, &seeds)
+        Self::run_seeded(bin, &seeds, names)
     }
 
-    fn run_seeded(bin: &Binary, seeds: &[(u64, String)]) -> Self {
+    fn run_seeded(bin: &Binary, seeds: &[(u64, String)], names: &BTreeMap<u64, String>) -> Self {
         let mut starts: BTreeMap<u64, (String, FunctionKind)> = BTreeMap::new();
         plt_entries(bin, &mut starts);
         let mut roots = roots(bin);
@@ -135,6 +137,11 @@ impl Analysis {
             }
         }
 
+        for (&addr, name) in names {
+            if bin.section_at(addr).is_some_and(|s| s.exec) {
+                starts.entry(addr).or_insert_with(|| (String::new(), FunctionKind::Code)).0 = name.clone();
+            }
+        }
         let bounds = bounds(bin, &starts);
         let raw: Vec<(u64, u64, Vec<iced_x86::Instruction>)> = bounds
             .iter()

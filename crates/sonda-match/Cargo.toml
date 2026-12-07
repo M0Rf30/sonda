@@ -1,0 +1,25 @@
+[package]
+name = "sonda-match"
+description = "sonda's matching decompilation: compile a C candidate and diff it against the original function with objdiff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["emu"]
+# Equivalence checking by emulation (pulls in Unicorn through sonda-emu).
+emu = ["dep:sonda-emu"]
+
+[dependencies]
+sonda-core = { path = "../sonda-core" }
+sonda-emu = { path = "../sonda-emu", optional = true }
+objdiff-core = { version = "3.8.3", default-features = false, features = ["std", "x86"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+object = { version = "0.41.0", default-features = false, features = ["read_core", "write", "elf", "std"] }
+tempfile = "3"
+thiserror = "2.0.21"
+
+[[test]]
+name = "licchk"
+required-features = ["emu"]
