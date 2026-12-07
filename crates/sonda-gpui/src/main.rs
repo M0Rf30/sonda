@@ -3,7 +3,6 @@
 //! `sonda-gpui [BINARY]`; without an argument it opens the licchk sample (`design/sample`).
 
 mod fonts;
-mod sample;
 mod syntax;
 // The whole token set mirrors tokens.css; screens pick roles up as they are ported.
 #[allow(dead_code)]
@@ -58,7 +57,7 @@ fn main() {
             app_id: Some("sonda".into()),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| cx.new(|cx| workbench::Workbench::new(bin, window, cx)))
+        cx.open_window(options, |window, cx| cx.new(|cx| workbench::Workbench::new(path.clone().into(), bin, window, cx)))
             .expect("open window");
         cx.activate(true);
     });

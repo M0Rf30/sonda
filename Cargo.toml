@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sonda-core", "crates/sonda-gpui"]
+members = ["crates/sonda-core", "crates/sonda-gpui", "crates/sonda-decomp", "crates/sonda-emu"]
 resolver = "3"
 
 [workspace.package]
@@ -15,3 +15,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicorn-engine = "2.1.5"

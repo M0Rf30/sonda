@@ -1,6 +1,6 @@
 //! The main workspace of `design/mockups/main.html`: function list, listing ‖ pseudocode with
-//! Kuna's line mappings linked both ways, status bar. Functions and listing come from sonda-core;
-//! pseudocode from the Kuna sample until the decompiler bridge exists.
+//! Kuna's line mappings linked both ways, status bar. Functions and listing come from sonda-core,
+//! pseudocode from Kuna run in the background (sonda-decomp).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -10,17 +10,18 @@ use gpui::{
 };
 use sonda_core::{Analysis, Binary, Function, FunctionKind};
 
-use crate::sample::{KunaSample, Pseudocode};
+use sonda_decomp::{Decompiled, Kuna, Pseudocode};
 use crate::syntax::{self, Role, Spans};
 use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
 
-actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Quit]);
+actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, Quit]);
 
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-shift-t", ToggleTheme, Some("Workbench")),
         KeyBinding::new("down", SelectNext, Some("Workbench")),
         KeyBinding::new("up", SelectPrevious, Some("Workbench")),
+        KeyBinding::new("e", Emulate, Some("Workbench")),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
 }
@@ -39,11 +40,75 @@ pub struct Workbench {
     analysis: Analysis,
     /// How each name in code is coloured.
     roles: HashMap<String, Role>,
-    kuna: KunaSample,
+    decomp: Decomp,
+    /// The open file, for work that reloads it on another thread.
+    path: std::path::PathBuf,
+    emu: Emu,
     /// Index into `analysis.functions`.
     current: usize,
     sel: Selection,
     focus: FocusHandle,
+}
+
+/// Where the decompiler is.
+enum Decomp {
+    Missing,
+    Running { version: String },
+    Ready { version: String, out: Decompiled },
+    Failed { version: String, error: String },
+}
+
+impl Decomp {
+    fn label(&self) -> SharedString {
+        match self {
+            Decomp::Missing => "Kuna not found".into(),
+            Decomp::Running { version } => format!("{version} · decompiling").into(),
+            Decomp::Ready { version, .. } => version.clone().into(),
+            Decomp::Failed { version, .. } => format!("{version} · failed").into(),
+        }
+    }
+}
+
+/// The last emulation of a function (`E`).
+enum Emu {
+    Idle,
+    Running(u64),
+    Done(Box<Emulated>),
+    Failed(u64, String),
+}
+
+/// What one emulated call did.
+struct Emulated {
+    func: u64,
+    stop: String,
+    insns: u64,
+    ret: u64,
+    executed: BTreeSet<u64>,
+    strings: Vec<(u64, String)>,
+    output: String,
+}
+
+/// Emulates `func` in a fresh emulator: pointer arguments get zeroed 256-byte buffers, so
+/// functions that fill an output buffer (like a string decryptor) can run with no setup.
+fn emulate(path: &std::path::Path, func: u64) -> Result<Emulated, String> {
+    let bin = Binary::open(path).map_err(|e| e.to_string())?;
+    let mut emu = sonda_emu::Emulator::new(&bin).map_err(|e| e.to_string())?;
+    let args: Vec<sonda_emu::Arg> = (0..6).map(|_| sonda_emu::Arg::buffer(256)).collect();
+    let run = emu.call(func, &args).map_err(|e| e.to_string())?;
+    let strings = sonda_emu::decoded_strings(&run, &emu);
+    let stop = match &run.stop {
+        sonda_emu::Stop::Returned => "returned".to_owned(),
+        other => format!("{other:?}"),
+    };
+    Ok(Emulated {
+        func,
+        stop,
+        insns: run.insns,
+        ret: run.ret,
+        executed: run.trace.iter().copied().collect(),
+        strings,
+        output: format!("{}{}", run.stdout, run.stderr),
+    })
 }
 
 /// One listing row: a label line or an instruction.
@@ -53,7 +118,7 @@ enum Row {
 }
 
 impl Workbench {
-    pub fn new(bin: Binary, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: std::path::PathBuf, bin: Binary, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let analysis = Analysis::run(&bin);
         let roles = analysis
             .names
@@ -68,19 +133,89 @@ impl Workbench {
         let current = start.and_then(|s| analysis.functions.iter().position(|f| f.addr == s.addr)).unwrap_or(0);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let mut this =
-            Self { bin, analysis, roles, kuna: KunaSample::load(), current, sel: Selection::default(), focus };
+        let decomp = match Kuna::locate() {
+            None => Decomp::Missing,
+            Some(kuna) => {
+                let version = kuna.version().unwrap_or_else(|_| "kuna".to_owned());
+                let p = path.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx.background_executor().spawn(async move { kuna.decompile_all(&p) }).await;
+                    this.update(cx, |w, cx| w.decompiled(result, cx)).ok();
+                })
+                .detach();
+                Decomp::Running { version }
+            }
+        };
+        let mut this = Self {
+            bin,
+            analysis,
+            roles,
+            decomp,
+            path,
+            emu: Emu::Idle,
+            current,
+            sel: Selection::default(),
+            focus,
+        };
         this.open_function(current);
         this
+    }
+
+    fn emulate_current(&mut self, cx: &mut Context<Self>) {
+        let func = self.function().addr;
+        if matches!(self.emu, Emu::Running(_)) {
+            return;
+        }
+        self.emu = Emu::Running(func);
+        let path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { emulate(&path, func) }).await;
+            this.update(cx, |w, cx| {
+                w.emu = match result {
+                    Ok(e) => Emu::Done(Box::new(e)),
+                    Err(e) => Emu::Failed(func, e),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The emulation result for the current function, if any.
+    fn emulated(&self) -> Option<&Emulated> {
+        match &self.emu {
+            Emu::Done(e) if e.func == self.function().addr => Some(e),
+            _ => None,
+        }
+    }
+
+    fn decompiled(&mut self, result: sonda_decomp::Result<Decompiled>, cx: &mut Context<Self>) {
+        let version = match &mut self.decomp {
+            Decomp::Running { version } => std::mem::take(version),
+            _ => return,
+        };
+        self.decomp = match result {
+            Ok(out) => Decomp::Ready { version, out },
+            Err(e) => Decomp::Failed { version, error: e.to_string() },
+        };
+        // Re-link the selection now that line mappings exist.
+        if let Some(a) = self.sel.cursor {
+            self.select_addr(a);
+        }
+        cx.notify();
     }
 
     fn function(&self) -> &Function {
         &self.analysis.functions[self.current]
     }
 
-    /// Kuna's pseudocode of the current function, when the open binary is the Kuna sample.
+    /// Kuna's pseudocode of the current function.
     fn pseudocode(&self) -> Option<&Pseudocode> {
-        (self.bin.name == self.kuna.file).then(|| self.kuna.get(self.function().addr)).flatten()
+        match &self.decomp {
+            Decomp::Ready { out, .. } => out.functions.get(&self.function().addr).filter(|p| !p.code.is_empty()),
+            _ => None,
+        }
     }
 
     fn select_addr(&mut self, addr: u64) {
@@ -194,6 +329,15 @@ fn badge(t: &Theme, text: &'static str, color: Rgba) -> gpui::Div {
 }
 
 impl Workbench {
+    fn decomp_color(&self, t: &Theme) -> Rgba {
+        match self.decomp {
+            Decomp::Ready { .. } => t.success,
+            Decomp::Running { .. } => t.warn,
+            Decomp::Failed { .. } => t.danger,
+            Decomp::Missing => t.meta,
+        }
+    }
+
     fn titlebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .h(px(mt::H_TITLEBAR))
@@ -344,10 +488,18 @@ impl Workbench {
                 let text = format!("{prefix}{mnem}{ops}");
                 let selected = self.sel.cursor == Some(addr);
                 let linked = self.sel.addrs.contains(&addr);
+                let ran = self.emulated().is_some_and(|e| e.executed.contains(&addr));
                 code_row(t, selected, linked)
                     .id(("insn", ix))
-                    .pl(px(mt::GUTTER_W))
                     .cursor_pointer()
+                    .child(
+                        div()
+                            .w(px(mt::GUTTER_W))
+                            .flex_none()
+                            .flex()
+                            .justify_center()
+                            .children(ran.then(|| div().size(px(5.0)).rounded_full().bg(t.success))),
+                    )
                     .child(styled(text, spans, t))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_addr(addr);
@@ -387,12 +539,52 @@ impl Workbench {
                     .text_color(t.syn_text)
                     .children(rows),
             )
+            .child(self.emu_strip(t))
+    }
+
+    /// The result of `E` on the current function: how it stopped, what it wrote and printed.
+    fn emu_strip(&self, t: &Theme) -> gpui::Div {
+        let strip = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .px(px(mt::SPACE_3))
+            .py(px(mt::SPACE_2))
+            .bg(t.surface)
+            .border_t_1()
+            .border_color(t.border)
+            .text_size(px(mt::TEXT_XS))
+            .text_color(t.muted);
+        let here = self.function().addr;
+        match &self.emu {
+            Emu::Running(f) if *f == here => strip.child("Emulating…"),
+            Emu::Failed(f, e) if *f == here => strip.child(div().text_color(t.danger).child(format!("Emulation failed: {e}"))),
+            Emu::Done(e) if e.func == here => strip
+                .child(format!(
+                    "Emulated: {} after {} instructions · rax 0x{:x} · {} addresses executed",
+                    e.stop,
+                    e.insns,
+                    e.ret,
+                    e.executed.len()
+                ))
+                .children(e.strings.iter().map(|(a, s)| {
+                    div()
+                        .mono()
+                        .text_color(t.fg_2)
+                        .child(format!("{a:x}  wrote \"{}\"", s.escape_debug()))
+                }))
+                .children((!e.output.is_empty()).then(|| {
+                    div().mono().text_color(t.fg_2).child(format!("output  \"{}\"", e.output.escape_debug()))
+                })),
+            _ => strip.child("E  emulate this function (pointer arguments get empty 256-byte buffers)"),
+        }
     }
 
     fn pseudocode_panel(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let f = self.function();
         let pseudo = self.pseudocode();
-        let sample = self.bin.name == self.kuna.file;
+
         let symbol = |w: &str| self.symbol_role(w);
         let header_right = div()
             .flex()
@@ -400,8 +592,8 @@ impl Workbench {
             .gap(px(6.0))
             .text_size(px(mt::TEXT_XS))
             .text_color(t.muted)
-            .child(div().size(px(6.0)).rounded_full().bg(if pseudo.is_some() { t.success } else { t.meta }))
-            .child(if sample { SharedString::from(self.kuna.version.clone()) } else { "Kuna not connected".into() });
+            .child(div().size(px(6.0)).rounded_full().bg(self.decomp_color(t)))
+            .child(self.decomp.label());
         let body: AnyElement = match pseudo {
             Some(p) => div()
                 .id("pseudocode")
@@ -447,10 +639,18 @@ impl Workbench {
                 .gap(px(mt::SPACE_1))
                 .child(div().text_color(t.fg).font_weight(weight::MEDIUM).child("No pseudocode"))
                 .child(div().text_color(t.muted).text_size(px(mt::TEXT_SM)).child(match f.kind {
-                    FunctionKind::Import => "Imported function: its code lives in a shared library.",
-                    FunctionKind::Thunk => "PLT thunk: a jump to an imported function.",
-                    FunctionKind::Code if sample => "Kuna produced no output for this function.",
-                    FunctionKind::Code => "The Kuna bridge isn't wired yet; pseudocode exists for the licchk sample only.",
+                    FunctionKind::Import => SharedString::from("Imported function: its code lives in a shared library."),
+                    FunctionKind::Thunk => "PLT thunk: a jump to an imported function.".into(),
+                    FunctionKind::Code => match &self.decomp {
+                        Decomp::Missing => "Kuna isn't installed: put kuna on PATH or set KUNA.".to_owned(),
+                        Decomp::Running { .. } => "Decompiling…".to_owned(),
+                        Decomp::Failed { error, .. } => error.clone(),
+                        Decomp::Ready { out, .. } => match out.functions.get(&f.addr).and_then(|p| p.error.clone()) {
+                            Some(e) => format!("Kuna failed on this function: {e}"),
+                            None => "Kuna produced no output for this function.".to_owned(),
+                        },
+                    }
+                    .into(),
                 }))
                 .into_any_element(),
         };
@@ -465,7 +665,6 @@ impl Workbench {
     }
 
     fn status_bar(&self, t: &Theme) -> impl IntoElement {
-        let kuna = self.bin.name == self.kuna.file;
         let (addr, place) = match self.sel.cursor {
             Some(a) => {
                 let place = self
@@ -503,8 +702,8 @@ impl Workbench {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().size(px(6.0)).rounded_full().bg(if kuna { t.success } else { t.meta }))
-                    .child(if kuna { SharedString::from(self.kuna.version.clone()) } else { "Kuna not connected".into() }),
+                    .child(div().size(px(6.0)).rounded_full().bg(self.decomp_color(t)))
+                    .child(self.decomp.label()),
             )
             .child(div().child(format!("{} {}", self.bin.format, self.bin.machine)))
     }
@@ -546,6 +745,10 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| {
                 this.step(-1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Emulate, _, cx| {
+                this.emulate_current(cx);
                 cx.notify();
             }))
             .size_full()

@@ -1,6 +1,6 @@
 [package]
 name = "sonda-gpui"
-description = "sonda on gpui-ce: the design system's theme and a preview window built from the licchk sample"
+description = "sonda on gpui-ce: the workbench over sonda-core and Kuna"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 sonda-core = { path = "../sonda-core" }
+sonda-decomp = { path = "../sonda-decomp" }
+sonda-emu = { path = "../sonda-emu" }
 gpui.workspace = true
 gpui_platform.workspace = true
 serde.workspace = true
