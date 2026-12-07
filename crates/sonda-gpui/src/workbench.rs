@@ -246,6 +246,27 @@ fn signature_dir() -> std::path::PathBuf {
     base.join("sonda/signatures")
 }
 
+/// Commits a proven match's source (and the binary's WARP file) to the git repository of
+/// matches beside the signature dir, so it can be pushed and shared.
+fn commit_match(bin: &str, name: &str, addr: u64, source: &std::path::Path, warp: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let repo = signature_dir().with_file_name("matches");
+    let git = |args: &[&str]| -> Result<(), String> {
+        let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().map_err(|e| format!("git: {e}"))?;
+        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
+    };
+    std::fs::create_dir_all(repo.join(bin)).map_err(|e| e.to_string())?;
+    if !repo.join(".git").exists() {
+        git(&["init", "-q"])?;
+    }
+    std::fs::copy(source, repo.join(bin).join(format!("{name}.c"))).map_err(|e| e.to_string())?;
+    if warp.exists() {
+        std::fs::copy(warp, repo.join(bin).join(format!("{bin}.warp"))).map_err(|e| e.to_string())?;
+    }
+    git(&["add", "-A", bin])?;
+    git(&["commit", "-qm", &format!("{bin}: {name} at {addr:x} (proven)")])?;
+    Ok(repo)
+}
+
 /// Names for `path`: real symbols if any source has them, else WARP matches.
 fn find_symbols(path: &std::path::Path) -> Result<Option<(Symbols, String)>, String> {
     let bin = Binary::open(path).map_err(|e| e.to_string())?;
@@ -301,6 +322,8 @@ enum PromptKind {
     RunArgs,
     /// A new value for a register of the stopped program (click a value in the Debug tab).
     SetReg { reg: &'static str },
+    /// A new qword at a stack address (click a value in the Debug tab's stack).
+    SetMem { addr: u64 },
     /// The name to publish a matched function under.
     Publish { addr: u64 },
 }
@@ -382,6 +405,16 @@ fn describe(ev: &sonda_debug::Event) -> (String, bool) {
         Event::Signaled(s) => (format!("killed by {s}"), true),
         Event::Signal(s, a) => (format!("{s} at {a:x}"), false),
     }
+}
+
+/// A user-typed number: `0x…` hex, else signed decimal.
+fn parse_value(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    match t.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16),
+        None => t.parse::<i64>().map(|v| v as u64),
+    }
+    .map_err(|_| format!("not a number: {t}"))
 }
 
 /// Runs one control command on either backend and collects the stop state.
@@ -914,6 +947,11 @@ impl Workbench {
                 .as_ref()
                 .and_then(|d| d.regs.iter().find(|(r, _)| *r == reg))
                 .map_or_else(String::new, |(_, v)| format!("0x{v:x}")),
+            PromptKind::SetMem { addr } => self
+                .debug
+                .as_ref()
+                .and_then(|d| d.stack.iter().find(|(a, _)| *a == addr))
+                .map_or_else(String::new, |(_, v)| format!("0x{v:x}")),
             PromptKind::Publish { addr } => self.analysis.function_at(addr).map_or_else(String::new, |f| f.name.clone()),
             PromptKind::Asm { addr } => self
                 .function()
@@ -1178,13 +1216,22 @@ impl Workbench {
         }
     }
 
-    fn set_reg(&mut self, reg: &'static str, text: &str) -> Result<(), String> {
-        let t = text.trim();
-        let value = match t.strip_prefix("0x") {
-            Some(h) => u64::from_str_radix(h, 16),
-            None => t.parse::<i64>().map(|v| v as u64),
+    fn set_mem(&mut self, addr: u64, text: &str) -> Result<(), String> {
+        let value = parse_value(text)?;
+        let d = self.debug.as_mut().filter(|d| !d.exited && !d.busy).ok_or("the program isn't stopped")?;
+        let bytes = value.to_le_bytes();
+        match &d.dbg {
+            Backend::Native(n) => n.write_mem(addr, &bytes).map_err(|e| e.to_string())?,
+            Backend::Emu { session, .. } => session.write(addr, bytes.to_vec()).map_err(|e| e.to_string())?,
         }
-        .map_err(|_| format!("not a number: {t}"))?;
+        if let Some(slot) = d.stack.iter_mut().find(|(a, _)| *a == addr) {
+            slot.1 = value;
+        }
+        Ok(())
+    }
+
+    fn set_reg(&mut self, reg: &'static str, text: &str) -> Result<(), String> {
+        let value = parse_value(text)?;
         let d = self.debug.as_mut().filter(|d| !d.exited && !d.busy).ok_or("the program isn't stopped")?;
         match &d.dbg {
             Backend::Native(n) => n.set_reg(reg, value).map_err(|e| e.to_string())?,
@@ -1223,7 +1270,12 @@ impl Workbench {
         self.rows = self.build_rows();
         self.export_warp();
         if let Some(m) = &mut self.matching {
-            m.name = name;
+            m.name = name.clone();
+            let warp = signature_dir().join(format!("{}.warp", self.bin.name));
+            self.saved = Some(match commit_match(&self.bin.name, &name, addr, &m.source, &warp) {
+                Ok(repo) => format!("published {name} → {} (git)", repo.display()),
+                Err(e) => format!("published {name}; git commit failed: {e}"),
+            });
         }
     }
 
@@ -1280,7 +1332,20 @@ impl Workbench {
                 .gap(u(mt::SPACE_3))
                 .px(u(mt::SPACE_3))
                 .child(div().text_color(t.meta).child(format!("{a:x}")))
-                .child(div().child(format!("{v:016x}")))
+                .child(
+                    div()
+                        .id(("stack", *a))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.surface_2))
+                        .child(format!("{v:016x}"))
+                        .on_click({
+                            let addr = *a;
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_prompt(PromptKind::SetMem { addr });
+                                cx.notify();
+                            })
+                        }),
+                )
                 .child(div().text_color(t.syn_name).child(note))
         });
         let frames = d.backtrace.iter().map(|a| {
@@ -1343,6 +1408,11 @@ impl Workbench {
         match prompt.kind {
             PromptKind::SetReg { reg } => {
                 if let Err(error) = self.set_reg(reg, &prompt.text) {
+                    self.prompt = Some(Prompt { error: Some(error), ..prompt });
+                }
+            }
+            PromptKind::SetMem { addr } => {
+                if let Err(error) = self.set_mem(addr, &prompt.text) {
                     self.prompt = Some(Prompt { error: Some(error), ..prompt });
                 }
             }
@@ -2174,6 +2244,7 @@ impl Workbench {
             let label = match p.kind {
                 PromptKind::Palette => String::new(),
                 PromptKind::SetReg { reg } => format!("New value for {reg} (hex 0x… or decimal)"),
+                PromptKind::SetMem { addr } => format!("New qword at {addr:x} (hex 0x… or decimal)"),
                 PromptKind::Publish { addr } => format!("Publish {addr:x} as (name; also written to your WARP signatures)"),
                 PromptKind::RunArgs => "Program arguments (Enter runs under the debugger, Esc cancels)".to_owned(),
                 PromptKind::Args => "Arguments (\"text\", 0x10, buf:64, hex:dead; empty = buffers)".to_owned(),
@@ -2546,7 +2617,7 @@ impl Render for Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::rename_subs;
+    use super::{parse_value, rename_subs};
 
     #[test]
     fn renames_whole_word_sub_names_only() {
@@ -2579,6 +2650,13 @@ mod tests {
         assert!(fuzzy("graph", "Toggle graph view") > fuzzy("graph", "Go to main replace hex"));
         assert!(fuzzy("emu", "Emulate function") > fuzzy("emu", "some main use"));
         assert!(fuzzy("", "anything").is_some());
+    }
+
+    #[test]
+    fn parse_value_takes_hex_and_negative_decimal() {
+        assert_eq!(parse_value(" 0x1f "), Ok(0x1f));
+        assert_eq!(parse_value("-1"), Ok(u64::MAX));
+        assert!(parse_value("zz").is_err());
     }
 
     #[test]
