@@ -7,6 +7,7 @@ mod syntax;
 // The whole token set mirrors tokens.css; screens pick roles up as they are ported.
 #[allow(dead_code)]
 mod theme;
+mod tour;
 mod workbench;
 
 use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};

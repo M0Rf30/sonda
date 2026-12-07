@@ -8,6 +8,9 @@
 //! [`Emulator::call`] then runs one function with SysV arguments and reports what it did.
 
 mod libc;
+mod session;
+
+pub use session::EmuSession;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -31,6 +34,12 @@ pub enum Error {
     Arg(String),
     #[error("cannot lay out the binary: {0}")]
     Layout(String),
+    /// A stepping call on an emulator that is not started or already ran to its end.
+    #[error("no function is running; call start() first")]
+    NotRunning,
+    /// The [`EmuSession`] thread is gone.
+    #[error("emulator session ended")]
+    SessionEnded,
 }
 
 /// Where the image is loaded; section addresses are file virtual addresses plus this.
@@ -309,13 +318,87 @@ pub(crate) struct State {
     steps: Vec<Step>,
     cur: Option<(u64, [u64; 16])>,
     pending_mem: Vec<(u64, u64)>,
-    indirect_cache: HashMap<u64, bool>,
+    insn_cache: HashMap<u64, InsnInfo>,
+    /// Shadow call stack: one frame per active `call`, outermost first (see [`Emulator::backtrace`]).
+    frames: Vec<Frame>,
+    /// Return address of a `call` just executed; becomes a frame at the next instruction hook.
+    pending_call: Option<u64>,
+    /// A `ret` was just executed; its frame is popped at the next instruction hook.
+    pending_ret: bool,
+    /// Whether breakpoints and depth limits apply (interactive session, not [`Emulator::call`]).
+    interactive: bool,
+    /// Breakpoint addresses.
+    bps: HashSet<u64>,
+    /// The next hook is the run's first instruction: breakpoints are skipped there.
+    first: bool,
+    /// Stop as soon as the shadow stack is shallower than this.
+    until_depth: Option<usize>,
+    hit: Hit,
     pending_indirect: Option<u64>,
     indirect: Vec<(u64, u64)>,
     indirect_seen: HashSet<(u64, u64)>,
 }
 
+/// A shadow-stack frame.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// Address of the callee's first instruction.
+    #[allow(dead_code)]
+    entry: u64,
+    /// Where the call returns to.
+    ret: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Other,
+    Call,
+    Ret,
+}
+
+#[derive(Clone, Copy)]
+struct InsnInfo {
+    len: u8,
+    kind: Kind,
+    indirect: bool,
+}
+
+/// Why an interactive run stopped on its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    None,
+    Breakpoint,
+    Depth,
+}
+
 impl State {
+    /// Applies the frame change of the previous instruction; `pc` is the instruction about to run.
+    fn settle(&mut self, pc: u64) {
+        if let Some(ret) = self.pending_call.take() {
+            self.frames.push(Frame { entry: pc, ret });
+        }
+        if std::mem::take(&mut self.pending_ret) {
+            self.frames.pop();
+        }
+    }
+
+    /// Whether an interactive run must stop before the instruction at `addr`.
+    fn must_stop(&mut self, addr: u64) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let first = std::mem::take(&mut self.first);
+        if !first && self.bps.contains(&addr) {
+            self.hit = Hit::Breakpoint;
+            return true;
+        }
+        if self.until_depth.is_some_and(|n| self.frames.len() < n) {
+            self.hit = Hit::Depth;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn note_write(&mut self, addr: u64, len: u64) {
         if len == 0 {
             return;
@@ -370,16 +453,26 @@ fn finish_step(uc: &mut Uc) {
     uc.get_data_mut().steps.push(Step { addr, writes, mem });
 }
 
-/// Whether the instruction at `addr` is an indirect `call`/`jmp` (cached).
-fn is_indirect(uc: &mut Uc, addr: u64) -> bool {
-    if let Some(&v) = uc.get_data().indirect_cache.get(&addr) {
+/// Length and control-flow class of the instruction at `addr` (cached).
+fn insn_info(uc: &mut Uc, addr: u64) -> InsnInfo {
+    if let Some(&v) = uc.get_data().insn_cache.get(&addr) {
         return v;
     }
     let bytes = uc.mem_read_as_vec(addr, 15).or_else(|_| uc.mem_read_as_vec(addr, (PAGE - (addr & (PAGE - 1))).min(15) as usize));
-    let v = bytes.is_ok_and(|b| {
-        matches!(Decoder::with_ip(64, &b, addr, DecoderOptions::NONE).decode().flow_control(), FlowControl::IndirectCall | FlowControl::IndirectBranch)
+    let v = bytes.map_or(InsnInfo { len: 1, kind: Kind::Other, indirect: false }, |b| {
+        let insn = Decoder::with_ip(64, &b, addr, DecoderOptions::NONE).decode();
+        let flow = insn.flow_control();
+        InsnInfo {
+            len: insn.len() as u8,
+            kind: match flow {
+                FlowControl::Call | FlowControl::IndirectCall => Kind::Call,
+                FlowControl::Return => Kind::Ret,
+                _ => Kind::Other,
+            },
+            indirect: matches!(flow, FlowControl::IndirectCall | FlowControl::IndirectBranch),
+        }
     });
-    uc.get_data_mut().indirect_cache.insert(addr, v);
+    uc.get_data_mut().insn_cache.insert(addr, v);
     v
 }
 
@@ -390,6 +483,21 @@ pub struct Emulator {
     trace_cap: usize,
     step_cap: usize,
     record: bool,
+    /// An interactive run started by [`start`](Self::start) can still be resumed.
+    running: bool,
+}
+
+/// What one stepping command did (see [`Emulator::step`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmuEvent {
+    /// Execution paused at this address, before the instruction there ran.
+    Step(u64),
+    /// A breakpoint at this address was reached.
+    Breakpoint(u64),
+    /// The started function returned; the value is `rax` (a C `int` is in the low 32 bits).
+    Returned(u64),
+    /// The run ended or hit a limit; only [`Stop::Budget`] and [`Stop::Timeout`] can be resumed.
+    Stopped(Stop),
 }
 
 fn page_down(a: u64) -> u64 {
@@ -423,7 +531,15 @@ impl Emulator {
                 steps: Vec::new(),
                 cur: None,
                 pending_mem: Vec::new(),
-                indirect_cache: HashMap::new(),
+                insn_cache: HashMap::new(),
+                frames: Vec::new(),
+                pending_call: None,
+                pending_ret: false,
+                interactive: false,
+                bps: HashSet::new(),
+                first: false,
+                until_depth: None,
+                hit: Hit::None,
                 pending_indirect: None,
                 indirect: Vec::new(),
                 indirect_seen: HashSet::new(),
@@ -525,6 +641,11 @@ impl Emulator {
         uc.add_code_hook(lo, hi.max(lo + 1) - 1, |uc, addr, _| {
             finish_step(uc);
             let s = uc.get_data_mut();
+            s.settle(addr);
+            if s.must_stop(addr) {
+                let _ = uc.emu_stop();
+                return;
+            }
             if s.insns >= s.budget {
                 s.stop.get_or_insert(Stop::Budget);
                 let _ = uc.emu_stop();
@@ -539,8 +660,15 @@ impl Emulator {
             {
                 s.indirect.push((from, addr));
             }
-            if is_indirect(uc, addr) {
-                uc.get_data_mut().pending_indirect = Some(addr);
+            let info = insn_info(uc, addr);
+            let s = uc.get_data_mut();
+            if info.indirect {
+                s.pending_indirect = Some(addr);
+            }
+            match info.kind {
+                Kind::Call => s.pending_call = Some(addr + u64::from(info.len)),
+                Kind::Ret => s.pending_ret = true,
+                Kind::Other => {}
             }
             if uc.get_data().record && uc.get_data().steps.len() < uc.get_data().step_cap {
                 let snap = snapshot(uc);
@@ -548,15 +676,23 @@ impl Emulator {
             }
         })?;
         uc.add_code_hook(STUB_BASE + STUB_STRIDE, STUB_BASE + stub_len - 1, |uc, addr, _| {
+            let s = uc.get_data_mut();
+            s.settle(addr);
+            if s.must_stop(addr) {
+                let _ = uc.emu_stop();
+                return;
+            }
             uc.get_data_mut().pending_indirect = None;
-            libc::dispatch(uc, addr)
+            libc::dispatch(uc, addr);
+            // The stub's `ret` runs next.
+            uc.get_data_mut().pending_ret = true;
         })?;
         uc.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, addr, size, _| {
             uc.get_data_mut().note_write(addr, size as u64);
             true
         })?;
 
-        Ok(Self { uc, budget: DEFAULT_BUDGET, timeout: DEFAULT_TIMEOUT, trace_cap: DEFAULT_TRACE_CAP, step_cap: DEFAULT_STEP_CAP, record: false })
+        Ok(Self { uc, budget: DEFAULT_BUDGET, timeout: DEFAULT_TIMEOUT, trace_cap: DEFAULT_TRACE_CAP, step_cap: DEFAULT_STEP_CAP, record: false, running: false })
     }
 
     /// Instruction budget per [`call`](Self::call) (default 1,000,000).
@@ -600,11 +736,8 @@ impl Emulator {
         Ok(self.uc.mem_write(addr, data)?)
     }
 
-    /// Runs the function at `func` with SysV arguments until it returns, stops, or exhausts the
-    /// budget/timeout. Memory and heap persist across calls; the stack, trace, writes and output
-    /// are per call. Faults and limits are reported in [`Run::stop`]; `Err` means the call could
-    /// not be set up.
-    pub fn call(&mut self, func: u64, args: &[Arg]) -> Result<Run> {
+    /// Resets the per-run state, copies `args` in and lays out stack and registers for `func`.
+    fn prepare(&mut self, func: u64, args: &[Arg], interactive: bool) -> Result<Vec<u64>> {
         {
             let s = self.uc.get_data_mut();
             s.insns = 0;
@@ -648,7 +781,26 @@ impl Emulator {
         self.uc.mem_write(rsp, &STUB_BASE.to_le_bytes())?;
         self.uc.reg_write(RegisterX86::RSP, rsp)?;
         self.uc.reg_write(RegisterX86::RAX, 0)?;
+        self.uc.reg_write(RegisterX86::RIP, func)?;
+        {
+            let s = self.uc.get_data_mut();
+            s.frames.clear();
+            s.pending_call = None;
+            s.pending_ret = false;
+            s.interactive = interactive;
+            s.until_depth = None;
+            s.hit = Hit::None;
+        }
+        self.running = interactive;
+        Ok(values)
+    }
 
+    /// Runs the function at `func` with SysV arguments until it returns, stops, or exhausts the
+    /// budget/timeout. Memory and heap persist across calls; the stack, trace, writes and output
+    /// are per call. Faults and limits are reported in [`Run::stop`]; `Err` means the call could
+    /// not be set up.
+    pub fn call(&mut self, func: u64, args: &[Arg]) -> Result<Run> {
+        let values = self.prepare(func, args, false)?;
         let started = Instant::now();
         let outcome = self.uc.emu_start(func, STUB_BASE, self.timeout.as_micros() as u64, 0);
         let rip = self.uc.reg_read(RegisterX86::RIP).unwrap_or(0);
@@ -683,6 +835,151 @@ impl Emulator {
     pub fn call_text(&mut self, func: u64, args: &str) -> Result<Run> {
         let args = Arg::parse_list(args)?;
         self.call(func, &args)
+    }
+
+    /// Sets up `func(args)` like [`call`](Self::call) but does not run it: drive it with
+    /// [`step`](Self::step), [`step_over`](Self::step_over), [`finish`](Self::finish) and
+    /// [`cont`](Self::cont). Output, stack and the shadow call stack restart; breakpoints are kept.
+    pub fn start(&mut self, func: u64, args: &[Arg]) -> Result<()> {
+        self.prepare(func, args, true)?;
+        Ok(())
+    }
+
+    /// Whether [`start`](Self::start)ed execution can still be resumed.
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn add_breakpoint(&mut self, addr: u64) {
+        self.uc.get_data_mut().bps.insert(addr);
+    }
+
+    pub fn remove_breakpoint(&mut self, addr: u64) {
+        self.uc.get_data_mut().bps.remove(&addr);
+    }
+
+    /// The breakpoint addresses, ascending.
+    pub fn breakpoints(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.uc.get_data().bps.iter().copied().collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Runs at most `count` instructions (0 = unlimited) from the current `rip`.
+    /// `until_depth`: also stop once the shadow stack is shallower than that.
+    /// `skip_bp`: ignore a breakpoint on the first instruction.
+    fn resume(&mut self, count: usize, until_depth: Option<usize>, skip_bp: bool) -> Result<EmuEvent> {
+        if !self.running {
+            return Err(Error::NotRunning);
+        }
+        let pc = self.pc();
+        {
+            let s = self.uc.get_data_mut();
+            s.insns = 0;
+            s.budget = self.budget;
+            s.stop = None;
+            s.hit = Hit::None;
+            s.first = skip_bp;
+            s.until_depth = until_depth;
+        }
+        let started = Instant::now();
+        let outcome = self.uc.emu_start(pc, STUB_BASE, self.timeout.as_micros() as u64, count);
+        let rip = self.pc();
+        finish_step(&mut self.uc);
+        let s = self.uc.get_data_mut();
+        s.settle(rip);
+        let (stop, hit) = (s.stop.take(), std::mem::replace(&mut s.hit, Hit::None));
+        let ended = |emu: &mut Self, ev: EmuEvent| {
+            emu.running = false;
+            ev
+        };
+        if let Some(stop) = stop {
+            if matches!(stop, Stop::Budget) {
+                return Ok(EmuEvent::Stopped(stop));
+            }
+            return Ok(ended(self, EmuEvent::Stopped(stop)));
+        }
+        Ok(match hit {
+            Hit::Breakpoint => EmuEvent::Breakpoint(rip),
+            Hit::Depth => EmuEvent::Step(rip),
+            Hit::None if rip == STUB_BASE => {
+                let ret = self.uc.reg_read(RegisterX86::RAX)?;
+                ended(self, EmuEvent::Returned(ret))
+            }
+            Hit::None => match outcome {
+                Err(e) => ended(self, EmuEvent::Stopped(Stop::Fault(format!("{e} at {rip:#x}")))),
+                Ok(()) if count == 0 && started.elapsed() >= self.timeout => EmuEvent::Stopped(Stop::Timeout),
+                Ok(()) => EmuEvent::Step(rip),
+            },
+        })
+    }
+
+    /// Executes one instruction. A call into a libc stub (and the stub's `ret`) counts as one step each.
+    pub fn step(&mut self) -> Result<EmuEvent> {
+        self.resume(1, None, true)
+    }
+
+    /// Like [`step`](Self::step), but a `call` runs until it returns (a breakpoint inside still stops it).
+    pub fn step_over(&mut self) -> Result<EmuEvent> {
+        let depth = self.uc.get_data().frames.len();
+        let ev = self.resume(1, None, true)?;
+        if matches!(ev, EmuEvent::Step(_)) && self.uc.get_data().frames.len() > depth {
+            return self.resume(0, Some(depth + 1), false);
+        }
+        Ok(ev)
+    }
+
+    /// Runs until the current function returns to its caller (a breakpoint stops it earlier).
+    /// At the outermost level this is [`cont`](Self::cont).
+    pub fn finish(&mut self) -> Result<EmuEvent> {
+        let depth = self.uc.get_data().frames.len();
+        self.resume(0, (depth > 0).then_some(depth), true)
+    }
+
+    /// Runs until a breakpoint, the function's return, a stop, or the budget/timeout.
+    pub fn cont(&mut self) -> Result<EmuEvent> {
+        self.resume(0, None, true)
+    }
+
+    /// The address of the next instruction to run.
+    pub fn pc(&self) -> u64 {
+        self.uc.reg_read(RegisterX86::RIP).unwrap_or(0)
+    }
+
+    /// Sets a register by its [`regs`](Self::regs) name (`rax`..`r15`, `rip`, `eflags`).
+    pub fn set_reg(&mut self, name: &str, value: u64) -> Result<()> {
+        let reg = match name {
+            "rip" => RIP,
+            "eflags" => EFLAGS,
+            _ => GPRS.iter().find(|(n, _)| *n == name).map(|&(_, r)| r).ok_or_else(|| Error::Arg(format!("unknown register {name}")))?,
+        };
+        Ok(self.uc.reg_write(reg, value)?)
+    }
+
+    /// Up to `n` quadwords from `rsp` upward as `(address, value)`; stops at unmapped memory.
+    pub fn stack(&self, n: usize) -> Vec<(u64, u64)> {
+        let rsp = self.uc.reg_read(RSP).unwrap_or(0);
+        (0..n as u64)
+            .map_while(|i| {
+                let addr = rsp.checked_add(i * 8)?;
+                let b = self.uc.mem_read_as_vec(addr, 8).ok()?;
+                Some((addr, u64::from_le_bytes(b.try_into().ok()?)))
+            })
+            .collect()
+    }
+
+    /// `(stdout, stderr)` produced since [`start`](Self::start).
+    pub fn output(&self) -> (String, String) {
+        let s = self.uc.get_data();
+        (String::from_utf8_lossy(&s.stdout).into_owned(), String::from_utf8_lossy(&s.stderr).into_owned())
+    }
+
+    /// The current `pc` followed by the return addresses of the active calls, innermost first, from a
+    /// shadow stack kept by the execution hooks (the started function's own return is not listed).
+    pub fn backtrace(&self) -> Vec<u64> {
+        let mut v = vec![self.pc()];
+        v.extend(self.uc.get_data().frames.iter().rev().map(|f| f.ret));
+        v
     }
 
     /// Reads `len` bytes of guest memory.

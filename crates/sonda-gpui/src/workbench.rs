@@ -14,9 +14,10 @@ use sonda_core::{Analysis, Binary, EdgeKind, Function, FunctionKind};
 use sonda_decomp::{Decompiled, Kuna, Pseudocode};
 use sonda_symbols::{SymbolSource, Symbols};
 use crate::syntax::{self, Role, Spans};
+use crate::tour::{Did, Panel, Tour};
 use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
 
-actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, ZoomIn, ZoomOut, ZoomReset, OpenPalette, DebugRun, DebugRunWith, DebugStop, DebugStepOver, DebugStepInto, DebugFinish, ToggleBreakpoint, Quit]);
+actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, ZoomIn, ZoomOut, ZoomReset, OpenPalette, DebugRun, DebugRunWith, DebugStop, DebugStepOver, DebugStepInto, DebugFinish, ToggleBreakpoint, ToggleTour, CloseTour, DebugEmulated, ToggleHex, Quit]);
 
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
@@ -42,6 +43,10 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("f11", DebugStepInto, Some("Workbench")),
         KeyBinding::new("shift-f11", DebugFinish, Some("Workbench")),
         KeyBinding::new("f9", ToggleBreakpoint, Some("Workbench")),
+        KeyBinding::new("f1", ToggleTour, Some("Workbench")),
+        KeyBinding::new("h", ToggleHex, Some("Workbench")),
+        KeyBinding::new("ctrl-shift-e", DebugEmulated, Some("Workbench")),
+        KeyBinding::new("escape", CloseTour, Some("Workbench")),
         KeyBinding::new("ctrl-shift-p", OpenPalette, Some("Workbench")),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
@@ -83,6 +88,7 @@ pub struct Workbench {
     /// Program arguments for debug runs (space separated, double quotes group).
     run_args: String,
     debug_error: Option<String>,
+    tour: Option<Tour>,
     /// Result of the last save, shown in the status bar.
     saved: Option<String>,
     emu: Emu,
@@ -90,7 +96,8 @@ pub struct Workbench {
     rows: Vec<Row>,
     listing_scroll: UniformListScrollHandle,
     /// Graph view instead of the listing (Space).
-    graph: bool,
+    view: View,
+    hex_scroll: UniformListScrollHandle,
     /// Block layout of the current function.
     layout: sonda_core::cfg::Layout,
     /// Index into `analysis.functions`.
@@ -295,7 +302,7 @@ enum PromptKind {
 
 /// A live debug session (sonda-debug over ptrace).
 struct Debug {
-    dbg: std::sync::Arc<sonda_debug::Debugger>,
+    dbg: Backend,
     /// A cont/step is in flight on the tracer thread.
     busy: bool,
     /// What the last stop was, in words.
@@ -310,6 +317,44 @@ struct Debug {
     exited: bool,
 }
 
+/// What runs the code under the Debug tab: the real process, or the emulator.
+#[derive(Clone)]
+enum Backend {
+    Native(std::sync::Arc<sonda_debug::Debugger>),
+    /// Emulating one function from its entry; `func` is where it started.
+    Emu { session: std::sync::Arc<sonda_emu::EmuSession>, func: u64 },
+}
+
+impl Backend {
+    fn label(&self) -> String {
+        match self {
+            Backend::Native(d) => format!("pid {}", d.pid()),
+            Backend::Emu { func, .. } => format!("emulating from {func:x}"),
+        }
+    }
+
+    fn add_breakpoint(&self, addr: u64) -> Result<(), String> {
+        match self {
+            Backend::Native(d) => d.add_breakpoint(addr).map_err(|e| e.to_string()),
+            Backend::Emu { session, .. } => session.add_breakpoint(addr).map(|_| ()).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn remove_breakpoint(&self, addr: u64) -> Result<(), String> {
+        match self {
+            Backend::Native(d) => d.remove_breakpoint(addr).map(|_| ()).map_err(|e| e.to_string()),
+            Backend::Emu { session, .. } => session.remove_breakpoint(addr).map(|_| ()).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn stop(&self) {
+        if let Backend::Native(d) = self {
+            d.interrupt().ok();
+            d.kill().ok();
+        }
+    }
+}
+
 /// Everything the UI shows after a stop, fetched on the tracer's side.
 struct Stop {
     status: String,
@@ -319,6 +364,8 @@ struct Stop {
     backtrace: Vec<u64>,
     output: String,
     exited: bool,
+    /// `output` is everything so far rather than new output.
+    replace_output: bool,
 }
 
 fn describe(ev: &sonda_debug::Event) -> (String, bool) {
@@ -332,8 +379,47 @@ fn describe(ev: &sonda_debug::Event) -> (String, bool) {
     }
 }
 
-/// Runs one control command and collects the stop state.
-fn debug_step(dbg: &sonda_debug::Debugger, cmd: DebugCmd) -> Result<Stop, String> {
+/// Runs one control command on either backend and collects the stop state.
+fn debug_step(backend: &Backend, cmd: DebugCmd) -> Result<Stop, String> {
+    match backend {
+        Backend::Native(d) => native_step(d, cmd),
+        Backend::Emu { session, .. } => emu_step(session, cmd),
+    }
+}
+
+fn emu_step(s: &sonda_emu::EmuSession, cmd: DebugCmd) -> Result<Stop, String> {
+    use sonda_emu::EmuEvent;
+    let ev = match cmd {
+        DebugCmd::Cont => s.cont(),
+        DebugCmd::Over => s.step_over(),
+        DebugCmd::Into => s.step(),
+        DebugCmd::Finish => s.finish(),
+    }
+    .map_err(|e| e.to_string())?;
+    let (status, exited) = match &ev {
+        EmuEvent::Step(a) => (format!("stopped at {a:x}"), false),
+        EmuEvent::Breakpoint(a) => (format!("breakpoint at {a:x}"), false),
+        EmuEvent::Returned(r) => (format!("returned 0x{r:x} ({})", *r as u32 as i32), true),
+        EmuEvent::Stopped(stop) => (format!("stopped: {stop:?}"), !matches!(stop, sonda_emu::Stop::Budget | sonda_emu::Stop::Timeout)),
+    };
+    let (out, err) = s.output().unwrap_or_default();
+    if exited {
+        return Ok(Stop { status, pc: None, regs: Vec::new(), stack: Vec::new(), backtrace: Vec::new(), output: out + &err, exited, replace_output: true });
+    }
+    Ok(Stop {
+        status,
+        pc: s.pc().ok(),
+        regs: s.regs().unwrap_or_default(),
+        stack: s.stack(16).unwrap_or_default(),
+        backtrace: s.backtrace().unwrap_or_default(),
+        output: out + &err,
+        exited,
+        // The emulator reports all output since the start, not just new output.
+        replace_output: true,
+    })
+}
+
+fn native_step(dbg: &sonda_debug::Debugger, cmd: DebugCmd) -> Result<Stop, String> {
     let ev = match cmd {
         DebugCmd::Cont => dbg.cont(),
         DebugCmd::Over => dbg.step_over(),
@@ -344,7 +430,7 @@ fn debug_step(dbg: &sonda_debug::Debugger, cmd: DebugCmd) -> Result<Stop, String
     let (status, exited) = describe(&ev);
     let (out, err) = dbg.take_output().unwrap_or_default();
     if exited {
-        return Ok(Stop { status, pc: None, regs: Vec::new(), stack: Vec::new(), backtrace: Vec::new(), output: out + &err, exited });
+        return Ok(Stop { status, pc: None, regs: Vec::new(), stack: Vec::new(), backtrace: Vec::new(), output: out + &err, exited, replace_output: false });
     }
     Ok(Stop {
         status,
@@ -354,6 +440,7 @@ fn debug_step(dbg: &sonda_debug::Debugger, cmd: DebugCmd) -> Result<Stop, String
         backtrace: dbg.backtrace().unwrap_or_default(),
         output: out + &err,
         exited,
+        replace_output: false,
     })
 }
 
@@ -364,6 +451,17 @@ enum DebugCmd {
     Into,
     Finish,
 }
+
+/// The middle panel's tabs, in header order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Listing = 0,
+    Graph = 1,
+    Hex = 2,
+}
+
+/// Bytes per hex row.
+const HEX_ROW: u64 = 16;
 
 /// What a palette entry does.
 enum PaletteAct {
@@ -381,6 +479,7 @@ struct PaletteItem {
 fn palette_commands() -> Vec<(&'static str, &'static str, Box<dyn gpui::Action>)> {
     vec![
         ("Toggle graph view", "Space", Box::new(ToggleGraph)),
+        ("Toggle hex view", "H", Box::new(ToggleHex)),
         ("Emulate function", "E", Box::new(Emulate)),
         ("Emulate function with arguments", "Shift E", Box::new(EmulateWith)),
         ("Assemble over selected instruction", "A", Box::new(Assemble)),
@@ -398,6 +497,8 @@ fn palette_commands() -> Vec<(&'static str, &'static str, Box<dyn gpui::Action>)
         ("Debug: step into", "F11", Box::new(DebugStepInto)),
         ("Debug: step out", "Shift F11", Box::new(DebugFinish)),
         ("Toggle breakpoint", "F9", Box::new(ToggleBreakpoint)),
+        ("Debug in emulator: current function", "Ctrl Shift E", Box::new(DebugEmulated)),
+        ("Walkthrough", "F1", Box::new(ToggleTour)),
         ("Quit", "Ctrl Q", Box::new(Quit)),
     ]
 }
@@ -528,10 +629,12 @@ impl Workbench {
             breakpoints: BTreeSet::new(),
             run_args: String::new(),
             debug_error: None,
+            tour: crate::tour::first_launch().then(Tour::new),
             saved: None,
             rows: Vec::new(),
             listing_scroll: UniformListScrollHandle::new(),
-            graph: false,
+            view: View::Listing,
+            hex_scroll: UniformListScrollHandle::new(),
             layout: Default::default(),
             current,
             sel: Selection::default(),
@@ -634,6 +737,7 @@ impl Workbench {
         if self.matching.take().is_some() {
             return;
         }
+        self.saw(Did::Match);
         let f = self.function();
         let (func, name) = (f.addr, f.name.clone());
         let mut dir = self.path.clone().into_os_string();
@@ -778,6 +882,9 @@ impl Workbench {
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { emulate(&path, func, &args) }).await;
             this.update(cx, |w, cx| {
+                if result.is_ok() {
+                    w.saw(Did::Emulate);
+                }
                 w.emu = match result {
                     Ok(e) => Emu::Done(Box::new(e)),
                     Err(e) => Emu::Failed(func, e),
@@ -929,7 +1036,7 @@ impl Workbench {
     fn debug_start(&mut self, cx: &mut Context<Self>) {
         let args = split_words(&self.run_args);
         let dbg = match sonda_debug::Debugger::spawn(&self.work_path, &args, None) {
-            Ok(d) => std::sync::Arc::new(d),
+            Ok(d) => Backend::Native(std::sync::Arc::new(d)),
             Err(e) => {
                 self.debug_error = Some(format!("cannot start: {e}"));
                 return;
@@ -954,6 +1061,49 @@ impl Workbench {
             exited: false,
         });
         self.debug_cmd(DebugCmd::Cont, cx);
+    }
+
+    /// Ctrl Shift E: debugs the current function in the emulator, from its entry, with the
+    /// `Shift E` arguments (empty buffers when none) and the breakpoints set.
+    fn debug_emulated(&mut self, cx: &mut Context<Self>) {
+        self.debug_stop();
+        let func = self.function().addr;
+        let args = if self.args.is_empty() {
+            Ok((0..6).map(|_| sonda_emu::Arg::buffer(256)).collect())
+        } else {
+            sonda_emu::Arg::parse_list(&self.args)
+        };
+        let started = args
+            .map_err(|e| e.to_string())
+            .and_then(|args| {
+                sonda_emu::EmuSession::spawn(&self.work_path, func, args, self.breakpoints.iter().copied().collect())
+                    .map_err(|e| e.to_string())
+            });
+        let session = match started {
+            Ok(s) => std::sync::Arc::new(s),
+            Err(e) => {
+                self.debug_error = Some(format!("cannot emulate: {e}"));
+                return;
+            }
+        };
+        self.debug_error = None;
+        let pc = session.pc().ok();
+        self.debug = Some(Debug {
+            dbg: Backend::Emu { session: session.clone(), func },
+            busy: false,
+            status: format!("at entry {func:x}"),
+            pc,
+            regs: session.regs().unwrap_or_default(),
+            changed: BTreeSet::new(),
+            stack: session.stack(16).unwrap_or_default(),
+            backtrace: session.backtrace().unwrap_or_default(),
+            output: String::new(),
+            exited: false,
+        });
+        if let Some(pc) = pc {
+            self.goto(pc);
+        }
+        cx.notify();
     }
 
     fn debug_cmd(&mut self, cmd: DebugCmd, cx: &mut Context<Self>) {
@@ -990,12 +1140,20 @@ impl Workbench {
                 d.regs = stop.regs;
                 d.stack = stop.stack;
                 d.backtrace = stop.backtrace;
-                d.output.push_str(&stop.output);
+                if stop.replace_output {
+                    d.output = stop.output;
+                } else {
+                    d.output.push_str(&stop.output);
+                }
                 d.exited = stop.exited;
+                let stopped = !stop.exited;
                 if let Some(pc) = stop.pc
                     && self.analysis.function_containing(pc).is_some()
                 {
                     self.goto(pc);
+                }
+                if stopped {
+                    self.saw(Did::DebugStop);
                 }
             }
         }
@@ -1003,20 +1161,22 @@ impl Workbench {
 
     fn debug_stop(&mut self) {
         if let Some(d) = self.debug.take() {
-            d.dbg.interrupt().ok();
-            d.dbg.kill().ok();
+            d.dbg.stop();
         }
     }
 
     fn toggle_breakpoint(&mut self) {
         let Some(addr) = self.sel.cursor else { return };
         let added = self.breakpoints.insert(addr);
+        if added {
+            self.saw(Did::Breakpoint);
+        }
         if !added {
             self.breakpoints.remove(&addr);
         }
         if let Some(d) = self.debug.as_ref().filter(|d| !d.exited && !d.busy) {
-            let r = if added { d.dbg.add_breakpoint(addr) } else { d.dbg.remove_breakpoint(addr).map(|_| ()) };
-            self.debug_error = r.err().map(|e| e.to_string());
+            let r = if added { d.dbg.add_breakpoint(addr) } else { d.dbg.remove_breakpoint(addr) };
+            self.debug_error = r.err();
         }
     }
 
@@ -1069,7 +1229,7 @@ impl Workbench {
                     .font_family(FONT_UI)
                     .text_size(u(mt::TEXT_SM))
                     .text_color(if d.exited { t.muted } else { t.fg })
-                    .child(format!("{} · pid {} · {}", self.bin.name, d.dbg.pid(), d.status)),
+                    .child(format!("{} · {} · {}", self.bin.name, d.dbg.label(), d.status)),
             )
             .children(self.debug_error.clone().map(|e| div().px(u(mt::SPACE_3)).text_color(t.danger).child(e)))
             .children((!d.regs.is_empty()).then(|| section("Registers")))
@@ -1119,7 +1279,10 @@ impl Workbench {
                 let pick = prompt.pick.min(items.len() - 1);
                 match items.swap_remove(pick).act {
                     PaletteAct::Run(action) => window.dispatch_action(action, cx),
-                    PaletteAct::Goto(addr) => self.goto(addr),
+                    PaletteAct::Goto(addr) => {
+                        self.goto(addr);
+                        self.saw(Did::PaletteGoto);
+                    }
                 }
             }
             PromptKind::Args => {
@@ -1174,6 +1337,7 @@ impl Workbench {
         self.emu = Emu::Idle;
         self.select_addr(addr);
         self.decompile(cx);
+        self.saw(Did::Patch);
         Ok(())
     }
 
@@ -1242,6 +1406,7 @@ impl Workbench {
     }
 
     fn select_line(&mut self, line: usize) {
+        self.saw(Did::ClickLine);
         let addrs: BTreeSet<u64> =
             self.pseudocode().map(|p| p.addrs_for_line(line).iter().copied().collect()).unwrap_or_default();
         self.sel = Selection { cursor: addrs.first().copied(), addrs, lines: BTreeSet::from([line]) };
@@ -1258,7 +1423,92 @@ impl Workbench {
         }
     }
 
+    /// Tells the walkthrough the user did `did`.
+    fn saw(&mut self, did: Did) {
+        if let Some(t) = &mut self.tour {
+            t.saw(did);
+        }
+    }
+
+    fn close_tour(&mut self) {
+        if self.tour.take().is_some() {
+            crate::tour::mark_done();
+        }
+    }
+
+    /// The panel the walkthrough points at.
+    fn tour_panel(&self) -> Panel {
+        self.tour.as_ref().map_or(Panel::None, |t| t.current().panel)
+    }
+
+    /// The walkthrough card, bottom right.
+    fn tour_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tour = self.tour.as_ref()?;
+        let step = tour.current();
+        let n = crate::tour::STEPS.len();
+        let last = tour.step + 1 == n;
+        let button = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .px(u(mt::SPACE_3))
+                .py(u(mt::SPACE_1))
+                .rounded(u(mt::RADIUS_SM))
+                .cursor_pointer()
+                .when_primary(primary, t)
+                .child(label)
+        };
+        let waiting = step.wait.map(|_| "Waiting for you to try it…");
+        Some(
+            div()
+                .absolute()
+                .right(u(mt::SPACE_4))
+                .bottom(u(mt::H_STATUS + mt::SPACE_4))
+                .w(u(380.0))
+                .p(u(mt::SPACE_4))
+                .flex()
+                .flex_col()
+                .gap(u(mt::SPACE_2))
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.accent)
+                .rounded(u(mt::RADIUS_SM))
+                .shadow_lg()
+                .child(div().text_size(u(mt::TEXT_XS)).text_color(t.muted).child(format!("Walkthrough · {} of {n}", tour.step + 1)))
+                .child(div().text_color(t.fg).font_weight(weight::STRONG).child(step.title))
+                .child(div().text_size(u(mt::TEXT_SM)).text_color(t.fg_2).child(step.body))
+                .children(waiting.map(|w| div().text_size(u(mt::TEXT_XS)).text_color(t.muted).child(w)))
+                .child(
+                    div()
+                        .flex()
+                        .gap(u(mt::SPACE_2))
+                        .text_size(u(mt::TEXT_SM))
+                        .child(button("tour-close", "Close", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.close_tour();
+                            cx.notify();
+                        })))
+                        .child(div().flex_1())
+                        .children((tour.step > 0).then(|| {
+                            button("tour-back", "Back", false).on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(t) = &mut this.tour {
+                                    t.back();
+                                }
+                                cx.notify();
+                            }))
+                        }))
+                        .child(button("tour-next", if last { "Finish" } else { "Next" }, true).on_click(cx.listener(|this, _, _, cx| {
+                            let more = this.tour.as_mut().is_some_and(Tour::next);
+                            if !more {
+                                this.close_tour();
+                            }
+                            cx.notify();
+                        }))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn step(&mut self, delta: isize) {
+        self.saw(Did::MoveCursor);
         let insns = &self.function().insns;
         let at = self.sel.cursor.and_then(|c| insns.iter().position(|i| i.addr == c)).unwrap_or(0);
         let next = (at as isize + delta).clamp(0, insns.len() as isize - 1) as usize;
@@ -1445,6 +1695,7 @@ impl Workbench {
     fn function_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.analysis.functions.len();
         div()
+            .tour_ring(self.tour_panel() == Panel::Functions, t)
             .w(u(240.0))
             .flex_none()
             .flex()
@@ -1513,6 +1764,7 @@ impl Workbench {
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_function(ix);
+                                this.saw(Did::OpenFunction);
                                 cx.notify();
                             }))
                     })),
@@ -1578,6 +1830,7 @@ impl Workbench {
                     .child(styled(text, spans, t))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_addr(addr);
+                        this.saw(Did::MoveCursor);
                         cx.notify();
                     }))
                     .into_any_element()
@@ -1600,6 +1853,7 @@ impl Workbench {
         .flex_1()
         .py(u(mt::SPACE_2));
         div()
+            .tour_ring(self.tour_panel() == Panel::Listing, t)
             .flex_1()
             .min_w_0()
             .flex()
@@ -1610,7 +1864,7 @@ impl Workbench {
             .child(panel_header_at(
                 t,
                 &["Listing", "Graph", "Hex"],
-                usize::from(self.graph),
+                self.view as usize,
                 Some(
                     div()
                         .text_size(u(mt::TEXT_XS))
@@ -1629,9 +1883,85 @@ impl Workbench {
                     .text_size(u(mt::CODE))
                     .line_height(u(mt::ROW_CODE))
                     .text_color(t.syn_text)
-                    .child(if self.graph { self.graph_view(t, cx).into_any_element() } else { rows.into_any_element() }),
+                    .child(match self.view {
+                        View::Listing => rows.into_any_element(),
+                        View::Graph => self.graph_view(t, cx).into_any_element(),
+                        View::Hex => self.hex_view(cx).into_any_element(),
+                    }),
             )
             .child(self.emu_strip(t))
+    }
+
+    /// The section holding the current function, 16 bytes a row: the selected instruction's
+    /// bytes in the selection tint, patched bytes in amber, ASCII on the right.
+    fn hex_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.bin.section_at(self.function().addr).map_or(0, |s| s.size.div_ceil(HEX_ROW) as usize);
+        uniform_list(
+            "hex",
+            rows,
+            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                let t = *cx.theme();
+                range.map(|ix| this.hex_row(ix, &t, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.hex_scroll)
+        .flex_1()
+        .py(u(mt::SPACE_2))
+    }
+
+    fn hex_row(&self, ix: usize, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(sec) = self.bin.section_at(self.function().addr) else { return div().into_any_element() };
+        let start = sec.addr + ix as u64 * HEX_ROW;
+        let end = (start + HEX_ROW).min(sec.end());
+        let bytes = self.bin.bytes_at(start).map_or(&[][..], |b| &b[..b.len().min((end - start) as usize)]);
+        let sel = self
+            .sel
+            .cursor
+            .and_then(|c| self.function().insns.iter().find(|i| i.addr == c))
+            .map(|i| i.addr..i.end());
+        let cells = (0..HEX_ROW).map(|k| {
+            let a = start + k;
+            let cell = div().w(u(CODE_CHAR_W * 3.0)).flex_none();
+            let Some(&b) = bytes.get(k as usize) else { return cell };
+            let patched = self.bin.patches().iter().any(|p| p.contains(a));
+            let selected = sel.as_ref().is_some_and(|r| r.contains(&a));
+            let cell = if selected { cell.bg(t.accent_tint_2) } else { cell };
+            cell.text_color(if patched { t.warn } else if b == 0 { t.meta } else { t.syn_text }).child(format!("{b:02x}"))
+        });
+        let ascii: String = bytes.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+        div()
+            .id(("hex", ix))
+            .h(u(mt::ROW_CODE))
+            .flex()
+            .items_center()
+            .pl(u(mt::GUTTER_W))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .child(div().w(u(CODE_CHAR_W * (sec.name.len() as f32 + 11.0))).flex_none().text_color(t.syn_addr).child(format!("{}:{start:08x}", sec.name)))
+            .children(cells)
+            .child(div().pl(u(CODE_CHAR_W)).text_color(t.fg_2).child(ascii))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                // Selects the instruction this row starts in, when it is code.
+                if this.analysis.function_containing(start).is_some() {
+                    let addr = this
+                        .analysis
+                        .function_containing(start)
+                        .and_then(|f| f.insns.iter().find(|i| i.end() > start).map(|i| i.addr))
+                        .unwrap_or(start);
+                    this.goto(addr);
+                    this.view = View::Hex;
+                    this.scroll_hex();
+                    cx.notify();
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// Scrolls the hex view to the cursor's row.
+    fn scroll_hex(&self) {
+        if let (Some(c), Some(sec)) = (self.sel.cursor, self.bin.section_at(self.function().addr)) {
+            self.hex_scroll.scroll_to_item(((c - sec.addr) / HEX_ROW) as usize, ScrollStrategy::Center);
+        }
     }
 
     /// Basic blocks laid out by `sonda_core::cfg::layout`, edges in IDA's colours: green taken,
@@ -1721,6 +2051,7 @@ impl Workbench {
                         .child(styled(format!("{mnem}{ops}"), spans, t))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_addr(addr);
+                            this.saw(Did::MoveCursor);
                             cx.notify();
                         }))
                 }))
@@ -1880,6 +2211,7 @@ impl Workbench {
                 .into_any_element(),
         };
         div()
+            .tour_ring(self.tour_panel() == Panel::Pseudocode, t)
             .flex_1()
             .min_w_0()
             .flex()
@@ -1916,6 +2248,7 @@ impl Workbench {
             n => format!("linked: {n} lines"),
         };
         div()
+            .tour_ring(self.tour_panel() == Panel::Status, t)
             .h(u(mt::H_STATUS))
             .flex_none()
             .flex()
@@ -1966,6 +2299,16 @@ trait StateExt: Styled + Sized {
         }
     }
 
+    /// A walkthrough-highlighted panel: a 2px accent ring.
+    fn tour_ring(self, on: bool, t: &Theme) -> Self {
+        if on { self.border_2().border_color(t.accent) } else { self }
+    }
+
+    /// The primary button fill (accent), else a quiet hover button.
+    fn when_primary(self, primary: bool, t: &Theme) -> Self {
+        if primary { self.bg(t.accent).text_color(t.accent_on) } else { self.text_color(t.muted) }
+    }
+
     /// The current function in the overview band: drawn in the accent.
     fn when_current(self, current: bool, t: &Theme) -> Self {
         if current { self.bg(t.accent_fg) } else { self }
@@ -1982,6 +2325,24 @@ impl Render for Workbench {
             .track_focus(&self.focus)
             .key_context(if self.prompt.is_some() { "Prompt" } else { "Workbench" })
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| this.prompt_key(ev, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleTour, _, cx| {
+                if this.tour.is_some() {
+                    this.close_tour();
+                } else {
+                    this.tour = Some(Tour::new());
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CloseTour, _, cx| {
+                this.close_tour();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &DebugEmulated, _, cx| this.debug_emulated(cx)))
+            .on_action(cx.listener(|this, _: &ToggleHex, _, cx| {
+                this.view = if this.view == View::Hex { View::Listing } else { View::Hex };
+                this.scroll_hex();
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &DebugRun, _, cx| {
                 this.debug_run(cx);
                 cx.notify();
@@ -2033,15 +2394,18 @@ impl Render for Workbench {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleGraph, _, cx| {
-                this.graph = !this.graph;
+                this.view = if this.view == View::Graph { View::Listing } else { View::Graph };
+                this.saw(Did::Graph);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 this.scale = zoom_step(this.scale, 1);
+                this.saw(Did::Zoom);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
                 this.scale = zoom_step(this.scale, -1);
+                this.saw(Did::Zoom);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
@@ -2080,6 +2444,7 @@ impl Render for Workbench {
                     .child(self.pseudocode_panel(&t, cx)),
             )
             .child(self.status_bar(&t))
+            .children(self.tour_card(&t, cx))
             .children(self.palette(&t, cx))
     }
 }

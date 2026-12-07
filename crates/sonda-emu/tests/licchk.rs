@@ -182,3 +182,107 @@ fn indirect_branches_none_in_sample() {
     let run = emu.call_text(0x1380, "\"alice\", \"nope\"").unwrap();
     assert!(run.indirect.is_empty());
 }
+
+mod interactive {
+    use super::*;
+    use sonda_emu::{EmuEvent, EmuSession};
+
+    const KEY: &str = "AAAA-BBBB-CCCC-DDDD";
+
+    fn started() -> Emulator {
+        let mut emu = emulator();
+        emu.start(0x1380, &[Arg::cstr("x"), Arg::cstr(KEY)]).unwrap();
+        emu
+    }
+
+    #[test]
+    fn breakpoint_step_over_and_finish() {
+        let mut emu = started();
+        emu.add_breakpoint(0x13a1);
+        assert_eq!(emu.breakpoints(), [0x13a1]);
+        assert_eq!(emu.cont().unwrap(), EmuEvent::Breakpoint(0x13a1));
+        assert_eq!(emu.pc(), 0x13a1);
+        assert_eq!(emu.backtrace(), [0x13a1]);
+
+        // step_over the call at 0x139c lands on 0x13a1 (the breakpoint there is not hit again).
+        let mut emu = started();
+        emu.add_breakpoint(0x13a1);
+        while emu.pc() != 0x139c {
+            assert!(matches!(emu.step().unwrap(), EmuEvent::Step(_)));
+        }
+        assert_eq!(emu.step_over().unwrap(), EmuEvent::Breakpoint(0x13a1));
+        emu.remove_breakpoint(0x13a1);
+
+        let mut emu = started();
+        while emu.pc() != 0x139c {
+            emu.step().unwrap();
+        }
+        assert_eq!(emu.step_over().unwrap(), EmuEvent::Step(0x13a1));
+
+        // Step into sub_1280: backtrace is [pc in sub_1280, 0x13a1].
+        let mut emu = started();
+        while emu.pc() != 0x139c {
+            emu.step().unwrap();
+        }
+        assert_eq!(emu.step().unwrap(), EmuEvent::Step(0x1280));
+        assert_eq!(emu.backtrace(), [0x1280, 0x13a1]);
+        emu.step().unwrap();
+        emu.step().unwrap();
+        let bt = emu.backtrace();
+        assert_eq!((bt.len(), bt[1]), (2, 0x13a1));
+        assert!((0x1280..0x1380).contains(&bt[0]), "{bt:x?}");
+        assert_eq!(emu.finish().unwrap(), EmuEvent::Step(0x13a1));
+        assert_eq!(emu.backtrace(), [0x13a1]);
+
+        // cont to the end: verify returns -4 (checksum mismatch).
+        let EmuEvent::Returned(ret) = emu.cont().unwrap() else { panic!() };
+        assert_eq!(ret as u32 as i32, -4);
+        assert!(!emu.is_running());
+        assert!(matches!(emu.step(), Err(sonda_emu::Error::NotRunning)));
+    }
+
+    #[test]
+    fn state_accessors() {
+        let mut emu = emulator();
+        emu.start(0x1400, &[Arg::buffer(64)]).unwrap();
+        let rsp = emu.regs().iter().find(|r| r.0 == "rsp").unwrap().1;
+        assert_eq!(emu.stack(2)[0], (rsp, sonda_emu::STUB_BASE));
+        emu.set_reg("rax", 7).unwrap();
+        assert_eq!(emu.regs().iter().find(|r| r.0 == "rax").unwrap().1, 7);
+        assert!(emu.set_reg("nope", 1).is_err());
+        assert!(matches!(emu.cont().unwrap(), EmuEvent::Returned(_)));
+    }
+
+    #[test]
+    fn stepping_a_libc_stub_is_one_step_and_output_accumulates() {
+        // verify calls strlen/strtoul through PLT stubs; stepping reaches them one instruction at a time.
+        let mut emu = started();
+        let mut steps = 0;
+        let mut seen_stub = false;
+        loop {
+            match emu.step().unwrap() {
+                EmuEvent::Step(pc) => seen_stub |= pc >= sonda_emu::STUB_BASE,
+                EmuEvent::Returned(_) => break,
+                e => panic!("{e:?}"),
+            }
+            steps += 1;
+            assert!(steps < 10_000);
+        }
+        assert!(seen_stub);
+        assert_eq!(emu.output(), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn session_runs_on_its_own_thread() {
+        let s = EmuSession::spawn(std::path::Path::new(SAMPLE), 0x1380, vec![Arg::cstr("x"), Arg::cstr(KEY)], vec![0x13a1]).unwrap();
+        fn send_sync<T: Send + Sync>(_: &T) {}
+        send_sync(&s);
+        std::thread::scope(|t| {
+            t.spawn(|| assert_eq!(s.cont().unwrap(), EmuEvent::Breakpoint(0x13a1)));
+        });
+        assert_eq!(s.backtrace().unwrap(), [0x13a1]);
+        assert_eq!(s.breakpoints().unwrap(), [0x13a1]);
+        let EmuEvent::Returned(ret) = s.cont().unwrap() else { panic!() };
+        assert_eq!(ret as u32 as i32, -4);
+    }
+}
