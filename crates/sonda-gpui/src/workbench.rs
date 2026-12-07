@@ -17,7 +17,7 @@ use crate::syntax::{self, Role, Spans};
 use crate::tour::{Did, Panel, Tour};
 use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
 
-actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, ZoomIn, ZoomOut, ZoomReset, OpenPalette, DebugRun, DebugRunWith, DebugStop, DebugStepOver, DebugStepInto, DebugFinish, ToggleBreakpoint, ToggleTour, CloseTour, DebugEmulated, ToggleHex, Quit]);
+actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, ZoomIn, ZoomOut, ZoomReset, OpenPalette, DebugRun, DebugRunWith, DebugStop, DebugStepOver, DebugStepInto, DebugFinish, ToggleBreakpoint, ToggleTour, CloseTour, DebugEmulated, ToggleHex, Publish, Quit]);
 
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
@@ -45,6 +45,7 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("f9", ToggleBreakpoint, Some("Workbench")),
         KeyBinding::new("f1", ToggleTour, Some("Workbench")),
         KeyBinding::new("h", ToggleHex, Some("Workbench")),
+        KeyBinding::new("p", Publish, Some("Workbench")),
         KeyBinding::new("ctrl-shift-e", DebugEmulated, Some("Workbench")),
         KeyBinding::new("escape", CloseTour, Some("Workbench")),
         KeyBinding::new("ctrl-shift-p", OpenPalette, Some("Workbench")),
@@ -298,6 +299,10 @@ enum PromptKind {
     Palette,
     /// Command-line arguments for a debug run.
     RunArgs,
+    /// A new value for a register of the stopped program (click a value in the Debug tab).
+    SetReg { reg: &'static str },
+    /// The name to publish a matched function under.
+    Publish { addr: u64 },
 }
 
 /// A live debug session (sonda-debug over ptrace).
@@ -480,6 +485,7 @@ fn palette_commands() -> Vec<(&'static str, &'static str, Box<dyn gpui::Action>)
     vec![
         ("Toggle graph view", "Space", Box::new(ToggleGraph)),
         ("Toggle hex view", "H", Box::new(ToggleHex)),
+        ("Match: publish proven function", "P", Box::new(Publish)),
         ("Emulate function", "E", Box::new(Emulate)),
         ("Emulate function with arguments", "Shift E", Box::new(EmulateWith)),
         ("Assemble over selected instruction", "A", Box::new(Assemble)),
@@ -839,7 +845,8 @@ impl Workbench {
                         }
                         Err(e) => div().text_color(t.danger).child(format!("emulation: {e}")),
                     }))
-                    .children(r.equiv.is_none().then(|| div().text_color(t.muted).child("Shift E sets arguments for an equivalence run")));
+                    .children(r.equiv.is_none().then(|| div().text_color(t.muted).child("Shift E sets arguments for an equivalence run")))
+                    .child(div().text_color(t.muted).child("P publishes once proven"));
                 let rows = r.report.rows.iter().map(|row| {
                     use sonda_match::RowKind;
                     let color = match row.kind {
@@ -902,6 +909,12 @@ impl Workbench {
             PromptKind::Args => self.args.clone(),
             PromptKind::Palette => String::new(),
             PromptKind::RunArgs => self.run_args.clone(),
+            PromptKind::SetReg { reg } => self
+                .debug
+                .as_ref()
+                .and_then(|d| d.regs.iter().find(|(r, _)| *r == reg))
+                .map_or_else(String::new, |(_, v)| format!("0x{v:x}")),
+            PromptKind::Publish { addr } => self.analysis.function_at(addr).map_or_else(String::new, |f| f.name.clone()),
             PromptKind::Asm { addr } => self
                 .function()
                 .insns
@@ -1165,6 +1178,55 @@ impl Workbench {
         }
     }
 
+    fn set_reg(&mut self, reg: &'static str, text: &str) -> Result<(), String> {
+        let t = text.trim();
+        let value = match t.strip_prefix("0x") {
+            Some(h) => u64::from_str_radix(h, 16),
+            None => t.parse::<i64>().map(|v| v as u64),
+        }
+        .map_err(|_| format!("not a number: {t}"))?;
+        let d = self.debug.as_mut().filter(|d| !d.exited && !d.busy).ok_or("the program isn't stopped")?;
+        match &d.dbg {
+            Backend::Native(n) => n.set_reg(reg, value).map_err(|e| e.to_string())?,
+            Backend::Emu { session, .. } => session.set_reg(reg, value).map_err(|e| e.to_string())?,
+        }
+        if let Some(slot) = d.regs.iter_mut().find(|(r, _)| *r == reg) {
+            slot.1 = value;
+        }
+        d.changed = BTreeSet::from([reg]);
+        Ok(())
+    }
+
+    /// P in the Match tab, once the match is proven (100%, or equivalent by emulation): names
+    /// the function as the user's and adds it to their WARP signatures.
+    fn try_publish(&mut self) {
+        let Some(m) = &self.matching else { return };
+        let MatchState::Done(r) = &m.state else {
+            self.saved = Some("Publish needs a finished match".to_owned());
+            return;
+        };
+        let proven = r.report.percent >= 100.0 || r.equiv.as_ref().is_some_and(|e| e.as_ref().is_ok_and(|rows| rows.iter().all(|x| x.agrees)));
+        if !proven {
+            self.saved = Some(format!("Not proven yet: {:.1}% and no agreeing equivalence run", r.report.percent));
+            return;
+        }
+        self.open_prompt(PromptKind::Publish { addr: m.func });
+    }
+
+    fn publish(&mut self, addr: u64, name: String) {
+        self.names.insert(addr, name.clone());
+        self.name_sources.insert(addr, SymbolSource::User);
+        let func = self.function().addr;
+        self.analysis = Analysis::rerun(&self.bin, &self.analysis, &self.names);
+        self.roles = roles(&self.analysis);
+        self.current = self.analysis.functions.iter().position(|f| f.addr == func).unwrap_or(0);
+        self.rows = self.build_rows();
+        self.export_warp();
+        if let Some(m) = &mut self.matching {
+            m.name = name;
+        }
+    }
+
     fn toggle_breakpoint(&mut self) {
         let Some(addr) = self.sel.cursor else { return };
         let added = self.breakpoints.insert(addr);
@@ -1181,7 +1243,7 @@ impl Workbench {
     }
 
     /// The Debug tab: status, registers, stack, backtrace, program output.
-    fn debug_view(&self, d: &Debug, t: &Theme) -> AnyElement {
+    fn debug_view(&self, d: &Debug, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let section = |title: &'static str| {
             div().px(u(mt::SPACE_3)).pt(u(mt::SPACE_3)).pb(u(mt::SPACE_1)).font_family(FONT_UI).text_size(u(mt::TEXT_XS)).text_color(t.muted).child(title)
         };
@@ -1193,7 +1255,21 @@ impl Workbench {
                     .flex()
                     .gap(u(mt::SPACE_2))
                     .child(div().w(u(56.0)).text_color(t.syn_register).child(*r))
-                    .child(div().text_color(color).child(format!("{v:016x}")))
+                    .child(
+                        div()
+                            .id(*r)
+                            .text_color(color)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_2))
+                            .child(format!("{v:016x}"))
+                            .on_click({
+                                let r: &'static str = r;
+                                cx.listener(move |this, _, _, cx| {
+                                    this.open_prompt(PromptKind::SetReg { reg: r });
+                                    cx.notify();
+                                })
+                            }),
+                    )
             }))
         });
         let names = &self.analysis.names;
@@ -1265,6 +1341,19 @@ impl Workbench {
     fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
         match prompt.kind {
+            PromptKind::SetReg { reg } => {
+                if let Err(error) = self.set_reg(reg, &prompt.text) {
+                    self.prompt = Some(Prompt { error: Some(error), ..prompt });
+                }
+            }
+            PromptKind::Publish { addr } => {
+                let name = prompt.text.trim().to_owned();
+                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    self.prompt = Some(Prompt { error: Some("a C identifier, please".to_owned()), ..prompt });
+                } else {
+                    self.publish(addr, name);
+                }
+            }
             PromptKind::RunArgs => {
                 self.run_args = prompt.text.trim().to_owned();
                 self.debug_stop();
@@ -2084,6 +2173,8 @@ impl Workbench {
         if let Some(p) = self.prompt.as_ref().filter(|p| p.kind != PromptKind::Palette) {
             let label = match p.kind {
                 PromptKind::Palette => String::new(),
+                PromptKind::SetReg { reg } => format!("New value for {reg} (hex 0x… or decimal)"),
+                PromptKind::Publish { addr } => format!("Publish {addr:x} as (name; also written to your WARP signatures)"),
                 PromptKind::RunArgs => "Program arguments (Enter runs under the debugger, Esc cancels)".to_owned(),
                 PromptKind::Args => "Arguments (\"text\", 0x10, buf:64, hex:dead; empty = buffers)".to_owned(),
                 PromptKind::Asm { addr } => format!("Assemble at {addr:x} (Enter patches, Esc cancels)"),
@@ -2224,7 +2315,7 @@ impl Workbench {
                 Some(header_right.into_any_element()),
             ))
             .child(match (&self.debug, &self.matching) {
-                (Some(d), _) => self.debug_view(d, t),
+                (Some(d), _) => self.debug_view(d, t, cx),
                 (None, Some(m)) => self.match_view(m, t),
                 (None, None) => body,
             })
@@ -2338,6 +2429,10 @@ impl Render for Workbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &DebugEmulated, _, cx| this.debug_emulated(cx)))
+            .on_action(cx.listener(|this, _: &Publish, _, cx| {
+                this.try_publish();
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleHex, _, cx| {
                 this.view = if this.view == View::Hex { View::Listing } else { View::Hex };
                 this.scroll_hex();
