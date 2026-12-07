@@ -16,7 +16,7 @@ use sonda_symbols::{SymbolSource, Symbols};
 use crate::syntax::{self, Role, Spans};
 use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
 
-actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, ZoomIn, ZoomOut, ZoomReset, OpenPalette, Quit]);
+actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, ZoomIn, ZoomOut, ZoomReset, OpenPalette, DebugRun, DebugRunWith, DebugStop, DebugStepOver, DebugStepInto, DebugFinish, ToggleBreakpoint, Quit]);
 
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
@@ -35,6 +35,13 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("ctrl-p", OpenPalette, Some("Workbench")),
+        KeyBinding::new("f5", DebugRun, Some("Workbench")),
+        KeyBinding::new("ctrl-f5", DebugRunWith, Some("Workbench")),
+        KeyBinding::new("shift-f5", DebugStop, Some("Workbench")),
+        KeyBinding::new("f10", DebugStepOver, Some("Workbench")),
+        KeyBinding::new("f11", DebugStepInto, Some("Workbench")),
+        KeyBinding::new("shift-f11", DebugFinish, Some("Workbench")),
+        KeyBinding::new("f9", ToggleBreakpoint, Some("Workbench")),
         KeyBinding::new("ctrl-shift-p", OpenPalette, Some("Workbench")),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
@@ -71,6 +78,11 @@ pub struct Workbench {
     matching: Option<Matching>,
     /// UI scale: every dimension is in rems of 16px × `scale` (Ctrl =/-/0).
     scale: f32,
+    debug: Option<Debug>,
+    breakpoints: BTreeSet<u64>,
+    /// Program arguments for debug runs (space separated, double quotes group).
+    run_args: String,
+    debug_error: Option<String>,
     /// Result of the last save, shown in the status bar.
     saved: Option<String>,
     emu: Emu,
@@ -166,6 +178,36 @@ fn run_match(path: &std::path::Path, addr: u64, name: &str, source: &std::path::
     Ok(MatchResult { report, equiv })
 }
 
+/// Splits program arguments on spaces; double quotes group words.
+fn split_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        out.push(cur);
+    }
+    out
+}
+
 /// Kuna names functions `sub_<hex>`; replaces each whole-word one `name_of` knows.
 fn rename_subs<'a>(line: &str, name_of: impl Fn(u64) -> Option<&'a str>) -> String {
     let mut out = String::with_capacity(line.len());
@@ -247,6 +289,80 @@ enum PromptKind {
     Asm { addr: u64 },
     /// The command palette: commands, functions, addresses.
     Palette,
+    /// Command-line arguments for a debug run.
+    RunArgs,
+}
+
+/// A live debug session (sonda-debug over ptrace).
+struct Debug {
+    dbg: std::sync::Arc<sonda_debug::Debugger>,
+    /// A cont/step is in flight on the tracer thread.
+    busy: bool,
+    /// What the last stop was, in words.
+    status: String,
+    pc: Option<u64>,
+    regs: Vec<(&'static str, u64)>,
+    /// Registers whose value changed at the last stop.
+    changed: BTreeSet<&'static str>,
+    stack: Vec<(u64, u64)>,
+    backtrace: Vec<u64>,
+    output: String,
+    exited: bool,
+}
+
+/// Everything the UI shows after a stop, fetched on the tracer's side.
+struct Stop {
+    status: String,
+    pc: Option<u64>,
+    regs: Vec<(&'static str, u64)>,
+    stack: Vec<(u64, u64)>,
+    backtrace: Vec<u64>,
+    output: String,
+    exited: bool,
+}
+
+fn describe(ev: &sonda_debug::Event) -> (String, bool) {
+    use sonda_debug::Event;
+    match ev {
+        Event::Breakpoint(a) => (format!("breakpoint at {a:x}"), false),
+        Event::Step(a) => (format!("stopped at {a:x}"), false),
+        Event::Exited(c) => (format!("exited with code {c}"), true),
+        Event::Signaled(s) => (format!("killed by {s}"), true),
+        Event::Signal(s, a) => (format!("{s} at {a:x}"), false),
+    }
+}
+
+/// Runs one control command and collects the stop state.
+fn debug_step(dbg: &sonda_debug::Debugger, cmd: DebugCmd) -> Result<Stop, String> {
+    let ev = match cmd {
+        DebugCmd::Cont => dbg.cont(),
+        DebugCmd::Over => dbg.step_over(),
+        DebugCmd::Into => dbg.step(),
+        DebugCmd::Finish => dbg.finish(),
+    }
+    .map_err(|e| e.to_string())?;
+    let (status, exited) = describe(&ev);
+    let (out, err) = dbg.take_output().unwrap_or_default();
+    if exited {
+        return Ok(Stop { status, pc: None, regs: Vec::new(), stack: Vec::new(), backtrace: Vec::new(), output: out + &err, exited });
+    }
+    Ok(Stop {
+        status,
+        pc: dbg.pc().ok(),
+        regs: dbg.regs().unwrap_or_default(),
+        stack: dbg.stack(16).unwrap_or_default(),
+        backtrace: dbg.backtrace().unwrap_or_default(),
+        output: out + &err,
+        exited,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum DebugCmd {
+    Cont,
+    Over,
+    Into,
+    Finish,
 }
 
 /// What a palette entry does.
@@ -275,6 +391,13 @@ fn palette_commands() -> Vec<(&'static str, &'static str, Box<dyn gpui::Action>)
         ("Zoom in", "Ctrl =", Box::new(ZoomIn)),
         ("Zoom out", "Ctrl -", Box::new(ZoomOut)),
         ("Reset zoom", "Ctrl 0", Box::new(ZoomReset)),
+        ("Debug: run / continue", "F5", Box::new(DebugRun)),
+        ("Debug: run with arguments", "Ctrl F5", Box::new(DebugRunWith)),
+        ("Debug: stop", "Shift F5", Box::new(DebugStop)),
+        ("Debug: step over", "F10", Box::new(DebugStepOver)),
+        ("Debug: step into", "F11", Box::new(DebugStepInto)),
+        ("Debug: step out", "Shift F11", Box::new(DebugFinish)),
+        ("Toggle breakpoint", "F9", Box::new(ToggleBreakpoint)),
         ("Quit", "Ctrl Q", Box::new(Quit)),
     ]
 }
@@ -401,6 +524,10 @@ impl Workbench {
             symbols: SymState::Looking,
             matching: None,
             scale: initial_scale(),
+            debug: None,
+            breakpoints: BTreeSet::new(),
+            run_args: String::new(),
+            debug_error: None,
             saved: None,
             rows: Vec::new(),
             listing_scroll: UniformListScrollHandle::new(),
@@ -667,6 +794,7 @@ impl Workbench {
         let text = match kind {
             PromptKind::Args => self.args.clone(),
             PromptKind::Palette => String::new(),
+            PromptKind::RunArgs => self.run_args.clone(),
             PromptKind::Asm { addr } => self
                 .function()
                 .insns
@@ -790,6 +918,180 @@ impl Workbench {
         )
     }
 
+    /// F5: starts the program under the debugger (stopping at breakpoints), or continues.
+    fn debug_run(&mut self, cx: &mut Context<Self>) {
+        match &self.debug {
+            Some(d) if !d.exited => self.debug_cmd(DebugCmd::Cont, cx),
+            _ => self.debug_start(cx),
+        }
+    }
+
+    fn debug_start(&mut self, cx: &mut Context<Self>) {
+        let args = split_words(&self.run_args);
+        let dbg = match sonda_debug::Debugger::spawn(&self.work_path, &args, None) {
+            Ok(d) => std::sync::Arc::new(d),
+            Err(e) => {
+                self.debug_error = Some(format!("cannot start: {e}"));
+                return;
+            }
+        };
+        self.debug_error = None;
+        for &bp in &self.breakpoints {
+            if let Err(e) = dbg.add_breakpoint(bp) {
+                self.debug_error = Some(format!("breakpoint {bp:x}: {e}"));
+            }
+        }
+        self.debug = Some(Debug {
+            dbg,
+            busy: false,
+            status: "started".to_owned(),
+            pc: None,
+            regs: Vec::new(),
+            changed: BTreeSet::new(),
+            stack: Vec::new(),
+            backtrace: Vec::new(),
+            output: String::new(),
+            exited: false,
+        });
+        self.debug_cmd(DebugCmd::Cont, cx);
+    }
+
+    fn debug_cmd(&mut self, cmd: DebugCmd, cx: &mut Context<Self>) {
+        let Some(d) = self.debug.as_mut().filter(|d| !d.busy && !d.exited) else { return };
+        d.busy = true;
+        d.status = "running…".to_owned();
+        let dbg = d.dbg.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { debug_step(&dbg, cmd) }).await;
+            this.update(cx, |w, cx| {
+                w.debug_stopped(result);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn debug_stopped(&mut self, result: Result<Stop, String>) {
+        let Some(d) = self.debug.as_mut() else { return };
+        d.busy = false;
+        match result {
+            Err(e) => d.status = format!("error: {e}"),
+            Ok(stop) => {
+                d.changed = stop
+                    .regs
+                    .iter()
+                    .filter(|(r, v)| d.regs.iter().any(|(pr, pv)| pr == r && pv != v))
+                    .map(|(r, _)| *r)
+                    .collect();
+                d.status = stop.status;
+                d.pc = stop.pc;
+                d.regs = stop.regs;
+                d.stack = stop.stack;
+                d.backtrace = stop.backtrace;
+                d.output.push_str(&stop.output);
+                d.exited = stop.exited;
+                if let Some(pc) = stop.pc
+                    && self.analysis.function_containing(pc).is_some()
+                {
+                    self.goto(pc);
+                }
+            }
+        }
+    }
+
+    fn debug_stop(&mut self) {
+        if let Some(d) = self.debug.take() {
+            d.dbg.interrupt().ok();
+            d.dbg.kill().ok();
+        }
+    }
+
+    fn toggle_breakpoint(&mut self) {
+        let Some(addr) = self.sel.cursor else { return };
+        let added = self.breakpoints.insert(addr);
+        if !added {
+            self.breakpoints.remove(&addr);
+        }
+        if let Some(d) = self.debug.as_ref().filter(|d| !d.exited && !d.busy) {
+            let r = if added { d.dbg.add_breakpoint(addr) } else { d.dbg.remove_breakpoint(addr).map(|_| ()) };
+            self.debug_error = r.err().map(|e| e.to_string());
+        }
+    }
+
+    /// The Debug tab: status, registers, stack, backtrace, program output.
+    fn debug_view(&self, d: &Debug, t: &Theme) -> AnyElement {
+        let section = |title: &'static str| {
+            div().px(u(mt::SPACE_3)).pt(u(mt::SPACE_3)).pb(u(mt::SPACE_1)).font_family(FONT_UI).text_size(u(mt::TEXT_XS)).text_color(t.muted).child(title)
+        };
+        let regs = d.regs.chunks(2).map(|pair| {
+            div().flex().px(u(mt::SPACE_3)).children(pair.iter().map(|(r, v)| {
+                let color = if d.changed.contains(r) { t.warn } else { t.syn_text };
+                div()
+                    .flex_1()
+                    .flex()
+                    .gap(u(mt::SPACE_2))
+                    .child(div().w(u(56.0)).text_color(t.syn_register).child(*r))
+                    .child(div().text_color(color).child(format!("{v:016x}")))
+            }))
+        });
+        let names = &self.analysis.names;
+        let stack = d.stack.iter().map(|(a, v)| {
+            let note = names.get(v).cloned().unwrap_or_default();
+            div()
+                .flex()
+                .gap(u(mt::SPACE_3))
+                .px(u(mt::SPACE_3))
+                .child(div().text_color(t.meta).child(format!("{a:x}")))
+                .child(div().child(format!("{v:016x}")))
+                .child(div().text_color(t.syn_name).child(note))
+        });
+        let frames = d.backtrace.iter().map(|a| {
+            let place = self.analysis.function_containing(*a).map(|f| format!("{}+0x{:x}", f.name, a - f.addr)).unwrap_or_default();
+            div().flex().gap(u(mt::SPACE_3)).px(u(mt::SPACE_3)).child(div().text_color(t.meta).child(format!("{a:x}"))).child(div().child(place))
+        });
+        div()
+            .id("debug")
+            .flex_1()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .mono()
+            .text_size(u(mt::CODE))
+            .line_height(u(mt::ROW_CODE))
+            .child(
+                div()
+                    .px(u(mt::SPACE_3))
+                    .py(u(mt::SPACE_2))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .font_family(FONT_UI)
+                    .text_size(u(mt::TEXT_SM))
+                    .text_color(if d.exited { t.muted } else { t.fg })
+                    .child(format!("{} · pid {} · {}", self.bin.name, d.dbg.pid(), d.status)),
+            )
+            .children(self.debug_error.clone().map(|e| div().px(u(mt::SPACE_3)).text_color(t.danger).child(e)))
+            .children((!d.regs.is_empty()).then(|| section("Registers")))
+            .children(regs)
+            .children((!d.stack.is_empty()).then(|| section("Stack")))
+            .children(stack)
+            .children((!d.backtrace.is_empty()).then(|| section("Backtrace")))
+            .children(frames)
+            .child(section("Output"))
+            .child(div().px(u(mt::SPACE_3)).child(if d.output.is_empty() { "(none yet)".to_owned() } else { d.output.clone() }))
+            .child(
+                div()
+                    .px(u(mt::SPACE_3))
+                    .py(u(mt::SPACE_3))
+                    .font_family(FONT_UI)
+                    .text_size(u(mt::TEXT_XS))
+                    .text_color(t.muted)
+                    .child("F5 continue · F10 step over · F11 step into · Shift F11 step out · F9 breakpoint · Shift F5 stop"),
+            )
+            .into_any_element()
+    }
+
     /// Opens the function holding `addr` with the cursor on it.
     fn goto(&mut self, addr: u64) {
         let Some(ix) = self.analysis.functions.iter().position(|f| f.contains(addr)) else { return };
@@ -803,6 +1105,11 @@ impl Workbench {
     fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
         match prompt.kind {
+            PromptKind::RunArgs => {
+                self.run_args = prompt.text.trim().to_owned();
+                self.debug_stop();
+                self.debug_start(cx);
+            }
             PromptKind::Palette => {
                 let mut items = self.palette_items(&prompt.text);
                 if items.is_empty() {
@@ -1250,7 +1557,11 @@ impl Workbench {
                 let linked = self.sel.addrs.contains(&addr);
                 let ran = self.emulated().is_some_and(|e| e.executed.contains(&addr));
                 let patched = self.bin.patches().iter().any(|p| p.contains(addr));
-                code_row(t, selected, linked)
+                let bp = self.breakpoints.contains(&addr);
+                let at_pc = self.debug.as_ref().and_then(|d| d.pc) == Some(addr);
+                let row = code_row(t, selected, linked);
+                let row = if at_pc { row.bg(t.warn_tint).border_color(t.warn) } else { row };
+                row
                     .id(("insn", ix))
                     .cursor_pointer()
                     .child(
@@ -1259,7 +1570,9 @@ impl Workbench {
                             .flex_none()
                             .flex()
                             .justify_center()
-                            .children(ran.then(|| div().size(u(5.0)).rounded_full().bg(t.success)))
+                            .children(bp.then(|| div().size(u(8.0)).rounded_full().bg(t.danger)))
+                            .children((at_pc && !bp).then(|| div().text_color(t.warn).child("▶")))
+                            .children((ran && !bp && !at_pc).then(|| div().size(u(5.0)).rounded_full().bg(t.success)))
                             .children(patched.then(|| div().w(u(2.0)).h(u(mt::ROW_CODE - 4.0)).bg(t.warn))),
                     )
                     .child(styled(text, spans, t))
@@ -1440,6 +1753,7 @@ impl Workbench {
         if let Some(p) = self.prompt.as_ref().filter(|p| p.kind != PromptKind::Palette) {
             let label = match p.kind {
                 PromptKind::Palette => String::new(),
+                PromptKind::RunArgs => "Program arguments (Enter runs under the debugger, Esc cancels)".to_owned(),
                 PromptKind::Args => "Arguments (\"text\", 0x10, buf:64, hex:dead; empty = buffers)".to_owned(),
                 PromptKind::Asm { addr } => format!("Assemble at {addr:x} (Enter patches, Esc cancels)"),
             };
@@ -1571,10 +1885,16 @@ impl Workbench {
             .flex()
             .flex_col()
             .bg(t.panel)
-            .child(panel_header_at(t, &["Pseudocode", "Match"], usize::from(self.matching.is_some()), Some(header_right.into_any_element())))
-            .child(match &self.matching {
-                Some(m) => self.match_view(m, t),
-                None => body,
+            .child(panel_header_at(
+                t,
+                &["Pseudocode", "Match", "Debug"],
+                if self.debug.is_some() { 2 } else { usize::from(self.matching.is_some()) },
+                Some(header_right.into_any_element()),
+            ))
+            .child(match (&self.debug, &self.matching) {
+                (Some(d), _) => self.debug_view(d, t),
+                (None, Some(m)) => self.match_view(m, t),
+                (None, None) => body,
             })
     }
 
@@ -1662,6 +1982,25 @@ impl Render for Workbench {
             .track_focus(&self.focus)
             .key_context(if self.prompt.is_some() { "Prompt" } else { "Workbench" })
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| this.prompt_key(ev, window, cx)))
+            .on_action(cx.listener(|this, _: &DebugRun, _, cx| {
+                this.debug_run(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &DebugRunWith, _, cx| {
+                this.open_prompt(PromptKind::RunArgs);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &DebugStop, _, cx| {
+                this.debug_stop();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &DebugStepOver, _, cx| this.debug_cmd(DebugCmd::Over, cx)))
+            .on_action(cx.listener(|this, _: &DebugStepInto, _, cx| this.debug_cmd(DebugCmd::Into, cx)))
+            .on_action(cx.listener(|this, _: &DebugFinish, _, cx| this.debug_cmd(DebugCmd::Finish, cx)))
+            .on_action(cx.listener(|this, _: &ToggleBreakpoint, _, cx| {
+                this.toggle_breakpoint();
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &OpenPalette, _, cx| {
                 this.open_prompt(PromptKind::Palette);
                 cx.notify();
@@ -1780,5 +2119,12 @@ mod tests {
         assert!(fuzzy("graph", "Toggle graph view") > fuzzy("graph", "Go to main replace hex"));
         assert!(fuzzy("emu", "Emulate function") > fuzzy("emu", "some main use"));
         assert!(fuzzy("", "anything").is_some());
+    }
+
+    #[test]
+    fn split_words_groups_quotes() {
+        use super::split_words;
+        assert_eq!(split_words("x  \"AAAA BBBB\" \"\""), ["x", "AAAA BBBB", ""]);
+        assert!(split_words("   ").is_empty());
     }
 }

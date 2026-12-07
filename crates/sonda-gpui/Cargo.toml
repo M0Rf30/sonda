@@ -13,6 +13,7 @@ sonda-emu = { path = "../sonda-emu" }
 sonda-asm = { path = "../sonda-asm" }
 sonda-symbols = { path = "../sonda-symbols" }
 sonda-match = { path = "../sonda-match" }
+sonda-debug = { path = "../sonda-debug" }
 gpui.workspace = true
 gpui_platform.workspace = true
 serde.workspace = true

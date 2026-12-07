@@ -1,0 +1,12 @@
+[package]
+name = "sonda-debug"
+description = "sonda's native Linux x86-64 debugger: ptrace-based, no gdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+nix = { version = "0.31", default-features = false, features = ["ptrace", "signal", "process", "personality", "poll", "fs"] }
+thiserror = "2.0.21"

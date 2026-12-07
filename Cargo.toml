@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/sonda-core", "crates/sonda-gpui", "crates/sonda-decomp", "crates/sonda-emu", "crates/sonda-asm", "crates/sonda-symbols", "crates/sonda-match"]
+members = ["crates/sonda-core", "crates/sonda-gpui", "crates/sonda-decomp", "crates/sonda-emu", "crates/sonda-asm", "crates/sonda-symbols", "crates/sonda-match", "crates/sonda-debug"]
 resolver = "3"
 
 [workspace.package]

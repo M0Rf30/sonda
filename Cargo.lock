@@ -3741,6 +3741,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "no_std_io2"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4893,7 +4905,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5739,6 +5751,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonda-debug"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "nix",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sonda-decomp"
 version = "0.1.0"
 dependencies = [
@@ -5769,6 +5790,7 @@ dependencies = [
  "serde_json",
  "sonda-asm",
  "sonda-core",
+ "sonda-debug",
  "sonda-decomp",
  "sonda-emu",
  "sonda-match",
