@@ -61,3 +61,44 @@ fn crack_verify_by_patching_it_to_return_zero() {
     assert_eq!(after.stop, Stop::Returned);
     assert_eq!(after.ret as u32, 0);
 }
+
+const ARM64_SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../design/sample/licchk.arm64.stripped");
+
+#[test]
+fn assembles_aarch64_statements() {
+    let asm = Assembler::aarch64().unwrap();
+    assert_eq!(asm.assemble("mov w0, #0; ret", 0xaa0).unwrap(), [0x00, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6]);
+    assert_eq!(asm.assemble("mov w0, #0", 0).unwrap(), [0x00, 0x00, 0x80, 0x52]);
+    assert_eq!(asm.assemble("ret", 0).unwrap(), [0xc0, 0x03, 0x5f, 0xd6]);
+    assert_eq!(asm.assemble("nop", 0).unwrap(), [0x1f, 0x20, 0x03, 0xd5]);
+    assert!(asm.assemble("xor eax, eax", 0).is_err());
+    assert!(Assembler::for_arch(sonda_core::Arch::Aarch64).unwrap().assemble("ret", 0).is_ok());
+}
+
+#[test]
+fn aarch64_branches_resolve_against_the_address() {
+    let asm = Assembler::aarch64().unwrap();
+    // The `bl 0x9c0` of verify at 0xad0 in the sample.
+    assert_eq!(asm.assemble("bl 0x9c0", 0xad0).unwrap(), 0x97ff_ffbcu32.to_le_bytes());
+    let names = |n: &str| (n == "sub_9c0").then_some(0x9c0);
+    assert_eq!(asm.assemble_with("bl sub_9c0", 0xad0, &names).unwrap(), 0x97ff_ffbcu32.to_le_bytes());
+    assert_eq!(asm.assemble_with("mov x0, #0x10", 0, &names).unwrap(), asm.assemble("mov x0, #0x10", 0).unwrap());
+}
+
+#[test]
+fn crack_aarch64_verify_by_patching_it_to_return_zero() {
+    let asm = Assembler::aarch64().unwrap();
+    let mut bin = Binary::open(ARM64_SAMPLE).unwrap();
+    let wrong = [Arg::cstr("alice"), Arg::cstr("0000-0000-0000-0000")];
+
+    let before = Emulator::new(&bin).unwrap().call(0xaa0, &wrong).unwrap();
+    assert_eq!((before.stop, before.ret as u32 as i32), (Stop::Returned, -4));
+
+    let analysis = Analysis::run(&bin);
+    let f = analysis.function_at(0xaa0).unwrap();
+    let code = asm.assemble("mov w0, #0; ret", 0xaa0).unwrap();
+    bin.patch_insns(&f.insns[..2], &code).unwrap();
+
+    let after = Emulator::new(&bin).unwrap().call(0xaa0, &wrong).unwrap();
+    assert_eq!((after.stop, after.ret as u32), (Stop::Returned, 0));
+}

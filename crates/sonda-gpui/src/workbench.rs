@@ -9,7 +9,7 @@ use gpui::{
     Rgba, SharedString, StatefulInteractiveElement, Styled, StyledText, Window, actions, div, px,
     ScrollStrategy, UniformListScrollHandle, uniform_list,
 };
-use sonda_core::{Analysis, Binary, EdgeKind, Function, FunctionKind};
+use sonda_core::{Analysis, Arch, Binary, EdgeKind, Function, FunctionKind};
 
 use sonda_decomp::{Decompiled, Kuna, Pseudocode};
 use sonda_symbols::{SymbolSource, Symbols};
@@ -172,7 +172,7 @@ fn run_match(path: &std::path::Path, addr: u64, name: &str, source: &std::path::
     let analysis = Analysis::rerun(&bin, &Analysis::run(&bin), names);
     let target = sonda_match::Target::from_analysis(&bin, &analysis, addr, name).map_err(|e| e.to_string())?;
     let c = std::fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let obj = sonda_match::compile(&c, &sonda_match::CompileOpts::for_func(name)).map_err(|e| e.to_string())?;
+    let obj = sonda_match::compile(&c, &sonda_match::CompileOpts::for_arch_func(bin.arch, name)).map_err(|e| e.to_string())?;
     let report = sonda_match::diff(target.object(), &obj, name).map_err(|e| e.to_string())?;
     let equiv = (!args.is_empty()).then(|| {
         let input = sonda_emu::Arg::parse_list(args).map_err(|e| e.to_string())?;
@@ -324,6 +324,8 @@ enum PromptKind {
     SetReg { reg: &'static str },
     /// A new qword at a stack address (click a value in the Debug tab's stack).
     SetMem { addr: u64 },
+    /// Bytes at an address from the hex view: live memory when debugging, else a patch.
+    HexBytes { addr: u64 },
     /// The name to publish a matched function under.
     Publish { addr: u64 },
 }
@@ -343,7 +345,13 @@ struct Debug {
     backtrace: Vec<u64>,
     output: String,
     exited: bool,
+    /// The current section as it is in the stopped program: `(start, bytes)`, read at each stop
+    /// for the hex view.
+    live: Option<(u64, Vec<u8>)>,
 }
+
+/// Most of a section the hex view mirrors from a stopped program.
+const LIVE_MAX: u64 = 1 << 20;
 
 /// What runs the code under the Debug tab: the real process, or the emulator.
 #[derive(Clone)]
@@ -372,6 +380,20 @@ impl Backend {
         match self {
             Backend::Native(d) => d.remove_breakpoint(addr).map(|_| ()).map_err(|e| e.to_string()),
             Backend::Emu { session, .. } => session.remove_breakpoint(addr).map(|_| ()).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        match self {
+            Backend::Native(d) => d.read_mem(addr, len).map_err(|e| e.to_string()),
+            Backend::Emu { session, .. } => session.read(addr, len).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Backend::Native(d) => d.write_mem(addr, bytes).map_err(|e| e.to_string()),
+            Backend::Emu { session, .. } => session.write(addr, bytes.to_vec()).map_err(|e| e.to_string()),
         }
     }
 
@@ -405,6 +427,18 @@ fn describe(ev: &sonda_debug::Event) -> (String, bool) {
         Event::Signaled(s) => (format!("killed by {s}"), true),
         Event::Signal(s, a) => (format!("{s} at {a:x}"), false),
     }
+}
+
+/// User-typed bytes: hex pairs, spaces optional (`90 90`, `c3`, `31c0`).
+fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let digits: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
+        return Err("hex bytes, two digits each".to_owned());
+    }
+    (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).map_err(|_| format!("not hex: {}", &digits[i..i + 2])))
+        .collect()
 }
 
 /// A user-typed number: `0x…` hex, else signed decimal.
@@ -619,7 +653,7 @@ fn emulate(path: &std::path::Path, func: u64, args: &str) -> Result<Emulated, St
     // The registers each instruction last wrote, for inline values.
     let mut values: HashMap<u64, Vec<(&'static str, u64)>> = HashMap::new();
     for step in &run.steps {
-        let w: Vec<_> = step.writes.iter().filter(|(r, _)| *r != "rip" && *r != "rsp" && *r != "eflags").copied().collect();
+        let w: Vec<_> = step.writes.iter().filter(|(r, _)| !matches!(*r, "rip" | "rsp" | "eflags" | "pc" | "sp" | "nzcv")).copied().collect();
         values.insert(step.addr, w);
     }
     Ok(Emulated {
@@ -952,6 +986,7 @@ impl Workbench {
                 .as_ref()
                 .and_then(|d| d.stack.iter().find(|(a, _)| *a == addr))
                 .map_or_else(String::new, |(_, v)| format!("0x{v:x}")),
+            PromptKind::HexBytes { addr } => self.hex_default(addr),
             PromptKind::Publish { addr } => self.analysis.function_at(addr).map_or_else(String::new, |f| f.name.clone()),
             PromptKind::Asm { addr } => self
                 .function()
@@ -972,6 +1007,15 @@ impl Workbench {
             "enter" => self.submit_prompt(window, cx),
             "up" => prompt.pick = prompt.pick.saturating_sub(1),
             "down" => prompt.pick += 1,
+            "u" if k.modifiers.control => {
+                prompt.text.clear();
+                prompt.pick = 0;
+            }
+            "backspace" if k.modifiers.control => {
+                let kept = prompt.text.trim_end().rfind(char::is_whitespace).map_or(0, |i| i + 1);
+                prompt.text.truncate(kept);
+                prompt.pick = 0;
+            }
             "backspace" => {
                 prompt.text.pop();
                 prompt.pick = 0;
@@ -1085,6 +1129,13 @@ impl Workbench {
     }
 
     fn debug_start(&mut self, cx: &mut Context<Self>) {
+        let host = if cfg!(target_arch = "aarch64") { Arch::Aarch64 } else { Arch::X86_64 };
+        if self.bin.arch != host {
+            self.debug_error =
+                Some(format!("{} binaries can't run on this machine; Ctrl Shift E debugs them in the emulator", self.bin.machine));
+            cx.notify();
+            return;
+        }
         let args = split_words(&self.run_args);
         let dbg = match sonda_debug::Debugger::spawn(&self.work_path, &args, None) {
             Ok(d) => Backend::Native(std::sync::Arc::new(d)),
@@ -1110,6 +1161,7 @@ impl Workbench {
             backtrace: Vec::new(),
             output: String::new(),
             exited: false,
+            live: None,
         });
         self.debug_cmd(DebugCmd::Cont, cx);
     }
@@ -1150,10 +1202,12 @@ impl Workbench {
             backtrace: session.backtrace().unwrap_or_default(),
             output: String::new(),
             exited: false,
+            live: None,
         });
         if let Some(pc) = pc {
             self.goto(pc);
         }
+        self.refresh_live();
         cx.notify();
     }
 
@@ -1206,6 +1260,7 @@ impl Workbench {
                 if stopped {
                     self.saw(Did::DebugStop);
                 }
+                self.refresh_live();
             }
         }
     }
@@ -1219,15 +1274,43 @@ impl Workbench {
     fn set_mem(&mut self, addr: u64, text: &str) -> Result<(), String> {
         let value = parse_value(text)?;
         let d = self.debug.as_mut().filter(|d| !d.exited && !d.busy).ok_or("the program isn't stopped")?;
-        let bytes = value.to_le_bytes();
-        match &d.dbg {
-            Backend::Native(n) => n.write_mem(addr, &bytes).map_err(|e| e.to_string())?,
-            Backend::Emu { session, .. } => session.write(addr, bytes.to_vec()).map_err(|e| e.to_string())?,
-        }
+        d.dbg.write(addr, &value.to_le_bytes())?;
         if let Some(slot) = d.stack.iter_mut().find(|(a, _)| *a == addr) {
             slot.1 = value;
         }
+        self.refresh_live();
         Ok(())
+    }
+
+    /// The stopped program, when there is one to read and write.
+    fn live_debug(&mut self) -> Option<&mut Debug> {
+        self.debug.as_mut().filter(|d| !d.exited && !d.busy)
+    }
+
+    /// Re-reads the current section from the stopped program for the hex view.
+    fn refresh_live(&mut self) {
+        let span = self.bin.section_at(self.function().addr).map(|s| (s.addr, s.size.min(LIVE_MAX) as usize));
+        let Some(d) = self.live_debug() else { return };
+        d.live = span.and_then(|(a, n)| d.dbg.read(a, n).ok().map(|b| (a, b)));
+    }
+
+    /// Writes hex bytes at `addr`: into the stopped program when debugging, else as a patch.
+    fn hex_write(&mut self, addr: u64, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let bytes = parse_hex_bytes(text)?;
+        if let Some(d) = self.live_debug() {
+            d.dbg.write(addr, &bytes)?;
+            self.refresh_live();
+            return Ok(());
+        }
+        self.bin.patch(addr, &bytes).map_err(|e| e.to_string())?;
+        self.after_patch(addr, cx)
+    }
+
+    /// What the hex view shows at `addr`: the stopped program's byte, else the file's.
+    fn hex_default(&self, addr: u64) -> String {
+        let live = self.debug.as_ref().and_then(|d| d.live.as_ref()).and_then(|(a, b)| b.get(addr.checked_sub(*a)? as usize..));
+        let bytes = live.or_else(|| self.bin.bytes_at(addr)).unwrap_or(&[]);
+        bytes.iter().take(8).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
     }
 
     fn set_reg(&mut self, reg: &'static str, text: &str) -> Result<(), String> {
@@ -1411,6 +1494,11 @@ impl Workbench {
                     self.prompt = Some(Prompt { error: Some(error), ..prompt });
                 }
             }
+            PromptKind::HexBytes { addr } => {
+                if let Err(error) = self.hex_write(addr, &prompt.text, cx) {
+                    self.prompt = Some(Prompt { error: Some(error), ..prompt });
+                }
+            }
             PromptKind::SetMem { addr } => {
                 if let Err(error) = self.set_mem(addr, &prompt.text) {
                     self.prompt = Some(Prompt { error: Some(error), ..prompt });
@@ -1459,7 +1547,7 @@ impl Workbench {
     /// Assembles `text` over the instruction at `addr` (spilling into the following ones when
     /// longer, NOP-padding when shorter), then re-analyses, re-decompiles and keeps the cursor.
     fn assemble_at(&mut self, addr: u64, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
-        let asm = sonda_asm::Assembler::x86_64().map_err(|e| e.to_string())?;
+        let asm = sonda_asm::Assembler::for_arch(self.bin.arch).map_err(|e| e.to_string())?;
         let names: HashMap<&str, u64> = self.analysis.names.iter().map(|(a, n)| (n.as_str(), *a)).collect();
         let bytes = asm.assemble_with(text, addr, &|w| names.get(w).copied()).map_err(|e| e.to_string())?;
         let f = self.function();
@@ -2072,7 +2160,15 @@ impl Workbench {
         let Some(sec) = self.bin.section_at(self.function().addr) else { return div().into_any_element() };
         let start = sec.addr + ix as u64 * HEX_ROW;
         let end = (start + HEX_ROW).min(sec.end());
-        let bytes = self.bin.bytes_at(start).map_or(&[][..], |b| &b[..b.len().min((end - start) as usize)]);
+        let len = (end - start) as usize;
+        let file = self.bin.bytes_at(start).map_or(&[][..], |b| &b[..b.len().min(len)]);
+        let live = self
+            .debug
+            .as_ref()
+            .and_then(|d| d.live.as_ref())
+            .and_then(|(a, b)| b.get(start.checked_sub(*a)? as usize..))
+            .map(|b| &b[..b.len().min(len)]);
+        let bytes = live.unwrap_or(file);
         let sel = self
             .sel
             .cursor
@@ -2081,11 +2177,22 @@ impl Workbench {
         let cells = (0..HEX_ROW).map(|k| {
             let a = start + k;
             let cell = div().w(u(CODE_CHAR_W * 3.0)).flex_none();
-            let Some(&b) = bytes.get(k as usize) else { return cell };
-            let patched = self.bin.patches().iter().any(|p| p.contains(a));
+            let Some(&b) = bytes.get(k as usize) else { return cell.into_any_element() };
+            // Amber: patched in the file, or different in the running program (breakpoints,
+            // self-modifying code, your writes).
+            let changed = self.bin.patches().iter().any(|p| p.contains(a)) || file.get(k as usize).is_some_and(|&f| f != b);
             let selected = sel.as_ref().is_some_and(|r| r.contains(&a));
             let cell = if selected { cell.bg(t.accent_tint_2) } else { cell };
-            cell.text_color(if patched { t.warn } else if b == 0 { t.meta } else { t.syn_text }).child(format!("{b:02x}"))
+            cell.id(("hexb", a))
+                .hover(|s| s.bg(t.surface_2))
+                .text_color(if changed { t.warn } else if b == 0 { t.meta } else { t.syn_text })
+                .child(format!("{b:02x}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_prompt(PromptKind::HexBytes { addr: a });
+                    cx.notify();
+                }))
+                .into_any_element()
         });
         let ascii: String = bytes.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
         div()
@@ -2244,6 +2351,13 @@ impl Workbench {
             let label = match p.kind {
                 PromptKind::Palette => String::new(),
                 PromptKind::SetReg { reg } => format!("New value for {reg} (hex 0x… or decimal)"),
+                PromptKind::HexBytes { addr } => {
+                    if self.debug.as_ref().is_some_and(|d| !d.exited) {
+                        format!("Bytes at {addr:x}, written to the running program")
+                    } else {
+                        format!("Bytes at {addr:x}, as a patch")
+                    }
+                }
                 PromptKind::SetMem { addr } => format!("New qword at {addr:x} (hex 0x… or decimal)"),
                 PromptKind::Publish { addr } => format!("Publish {addr:x} as (name; also written to your WARP signatures)"),
                 PromptKind::RunArgs => "Program arguments (Enter runs under the debugger, Esc cancels)".to_owned(),
@@ -2271,7 +2385,7 @@ impl Workbench {
             Emu::Failed(f, e) if *f == here => strip.child(div().text_color(t.danger).child(format!("Emulation failed: {e}"))),
             Emu::Done(e) if e.func == here => strip
                 .child(format!(
-                    "Emulated({}): {} after {} instructions · rax 0x{:x} · {} addresses executed",
+                    "Emulated({}): {} after {} instructions · returned 0x{:x} · {} addresses executed",
                     if e.args.is_empty() { "buffers" } else { &e.args },
                     e.stop,
                     e.insns,
@@ -2430,6 +2544,8 @@ impl Workbench {
                 div().text_color(t.warn).child(format!("{n} patch{}", if n == 1 { "" } else { "es" }))
             }))
             .children(self.saved.clone().map(|s| div().child(s)))
+            // Start failures have no Debug tab to show in.
+            .children(self.debug.is_none().then(|| self.debug_error.clone()).flatten().map(|e| div().text_color(t.danger).child(e)))
             .children(((self.scale - 1.0).abs() > 0.001).then(|| div().child(format!("{:.0}%", self.scale * 100.0))))
             .child(div().child(match &self.symbols {
                 SymState::Looking => "symbols: looking…".to_owned(),
@@ -2617,7 +2733,7 @@ impl Render for Workbench {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_value, rename_subs};
+    use super::{parse_hex_bytes, parse_value, rename_subs};
 
     #[test]
     fn renames_whole_word_sub_names_only() {
@@ -2650,6 +2766,14 @@ mod tests {
         assert!(fuzzy("graph", "Toggle graph view") > fuzzy("graph", "Go to main replace hex"));
         assert!(fuzzy("emu", "Emulate function") > fuzzy("emu", "some main use"));
         assert!(fuzzy("", "anything").is_some());
+    }
+
+    #[test]
+    fn parse_hex_bytes_accepts_spaced_and_packed() {
+        assert_eq!(parse_hex_bytes("90 90"), Ok(vec![0x90, 0x90]));
+        assert_eq!(parse_hex_bytes("31c0c3"), Ok(vec![0x31, 0xc0, 0xc3]));
+        assert!(parse_hex_bytes("9").is_err());
+        assert!(parse_hex_bytes("zz").is_err());
     }
 
     #[test]

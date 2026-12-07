@@ -2,9 +2,11 @@
 //! cross-references and strings. The UI, the decompiler bridge and the debugger build on the
 //! [`Analysis`] it produces.
 //!
-//! Supported so far: ELF64 x86-64 (executables and PIE), disassembled with iced-x86.
+//! Supported so far: ELF64 x86-64 (disassembled with iced-x86) and little-endian AArch64
+//! (decoderant-a64), executables and PIE.
 
 mod analysis;
+mod arm64;
 mod binary;
 pub mod cfg;
 mod disasm;
@@ -12,7 +14,7 @@ mod patch;
 
 pub use cfg::{Block, Edge, EdgeKind};
 pub use analysis::{Analysis, Function, FunctionKind, StringLit, Xref, XrefKind};
-pub use binary::{Binary, FileKind, Section};
+pub use binary::{Arch, Binary, FileKind, Section};
 pub use disasm::{Flow, Insn};
 pub use patch::{Patch, fit_patch};
 

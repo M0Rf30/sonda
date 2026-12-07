@@ -83,7 +83,7 @@ pub const STEPS: &[Step] = &[
     },
     Step {
         title: "Patch",
-        body: "A assembles over the selected instruction; sonda re-analyses, re-decompiles and can re-emulate the patched code. Ctrl S saves <file>.patched. Try A, type an instruction such as `xor eax,eax` and press Enter, or press Next to skip.",
+        body: "A assembles over the selected instruction; sonda re-analyses, re-decompiles and can re-emulate the patched code. Ctrl S saves <file>.patched. Try A, type an instruction such as `xor eax,eax` (or `mov w0, #0` on ARM64) and press Enter, or press Next to skip.",
         panel: Panel::Listing,
         wait: Some(Did::Patch),
     },

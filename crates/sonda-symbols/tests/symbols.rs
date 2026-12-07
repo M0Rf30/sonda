@@ -114,6 +114,98 @@ fn guid_is_independent_of_relocated_operands() {
     assert_ne!(signer.function_guid(verify), signer.function_guid(&other));
 }
 
+#[test]
+fn aarch64_symtab_and_build_id() {
+    let data = std::fs::read(sample("licchk.arm64")).unwrap();
+    let syms = extract(&data, SymbolSource::Binary).unwrap();
+    for name in ["checksum", "parse_key", "verify", "main"] {
+        assert!(syms.functions.values().any(|s| s.name == name), "{name} missing: {syms:?}");
+    }
+    let stripped = std::fs::read(sample("licchk.arm64.stripped")).unwrap();
+    let id = build_id_hex(&stripped).unwrap().expect("build id");
+    assert_eq!(id.len(), 40);
+    if let Ok(out) = Command::new("readelf").arg("-n").arg(sample("licchk.arm64.stripped")).output() {
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("Build ID: {id}")));
+    }
+    assert!(!extract(&stripped, SymbolSource::Binary).unwrap().functions.contains_key(&0xaa0));
+}
+
+#[test]
+fn aarch64_warp_round_trip_recovers_names_on_stripped() {
+    let full = Binary::open(sample("licchk.arm64")).unwrap();
+    let stripped = Binary::open(sample("licchk.arm64.stripped")).unwrap();
+    let full_an = Analysis::run(&full);
+    let stripped_an = Analysis::run(&stripped);
+    let symbols = extract(&full.data, SymbolSource::Binary).unwrap();
+
+    let bytes = signatures::write(&full, &full_an, &symbols).unwrap();
+    let file = ::warp::WarpFile::from_bytes(&bytes).unwrap();
+    assert!(file.chunks.iter().all(|c| {
+        let t = &c.header.target;
+        t.architecture.as_deref() == Some("aarch64") && t.platform.as_deref() == Some("linux-aarch64")
+    }));
+    let db = SignatureDb::from_bytes("licchk.warp", &bytes).unwrap();
+
+    let found = db.identify(&stripped, &stripped_an);
+    for (addr, name) in [(0x800, "main"), (0x9c0, "checksum"), (0x9e4, "parse_key"), (0xaa0, "verify"), (0xb0c, "decrypt.constprop.0")] {
+        let s = found.functions.get(&addr).unwrap_or_else(|| panic!("{name} at {addr:#x} not matched: {found:?}"));
+        assert_eq!(s.name, name);
+        assert_eq!(s.source, SymbolSource::Warp("licchk.warp".into()));
+    }
+}
+
+#[test]
+fn aarch64_guid_is_independent_of_relocated_operands() {
+    let bin = Binary::open(sample("licchk.arm64")).unwrap();
+    let an = Analysis::run(&bin);
+    let signer = Signer::new(&bin);
+    let word = |i: &sonda_core::Insn| u32::from_le_bytes(i.bytes[..4].try_into().unwrap());
+    let set = |i: &mut sonda_core::Insn, w: u32| i.bytes = w.to_le_bytes().to_vec();
+
+    // `verify` calls parse_key and checksum with `bl`: change their displacements.
+    let verify = an.functions.iter().find(|f| f.insns.iter().filter(|i| i.mnemonic == "bl").count() >= 2).unwrap();
+    let mut moved = verify.clone();
+    let mut changed = 0;
+    for insn in &mut moved.insns {
+        if insn.mnemonic == "bl" {
+            set(insn, word(insn) ^ 0x10);
+            changed += 1;
+        }
+    }
+    assert!(changed >= 1);
+    assert_eq!(signer.function_guid(verify), signer.function_guid(&moved));
+
+    // `decrypt` builds the address of its table with adrp + ldr + add: the page and the low 12
+    // bits move with the layout (its page is 0 here, so it can only move up).
+    let decrypt = an
+        .functions
+        .iter()
+        .find(|f| f.insns.iter().any(|i| i.mnemonic == "adrp") && f.insns.iter().any(|i| i.mnemonic == "add" && i.mem_ref.is_some()))
+        .unwrap();
+    let mut moved = decrypt.clone();
+    let mut changed = 0;
+    for insn in &mut moved.insns {
+        let w = word(insn);
+        if insn.mnemonic == "adrp" {
+            // Retarget the page into the data segment (0x1f000, where it stays a pointer).
+            set(insn, w ^ (3 << 29) ^ (7 << 5));
+            changed += 1;
+        } else if insn.mem_ref.is_some() && insn.mnemonic == "add" {
+            set(insn, w ^ (0x10 << 10));
+            changed += 1;
+        }
+    }
+    assert!(changed >= 2);
+    assert_eq!(signer.function_guid(decrypt), signer.function_guid(&moved));
+
+    // Changing an ordinary instruction changes it.
+    let mut other = decrypt.clone();
+    let i = other.insns.iter().position(|i| i.mem_ref.is_none() && i.mnemonic != "adrp" && i.flow == sonda_core::Flow::Next).unwrap();
+    let w = word(&other.insns[i]);
+    set(&mut other.insns[i], w ^ 0x1);
+    assert_ne!(signer.function_guid(decrypt), signer.function_guid(&other));
+}
+
 fn serve(buildid: &str, body: Vec<u8>) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

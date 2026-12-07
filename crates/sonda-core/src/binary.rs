@@ -11,9 +11,22 @@ const SHT_NOBITS: u32 = 8;
 const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
-const R_X86_64_GLOB_DAT: u32 = 6;
-const R_X86_64_JUMP_SLOT: u32 = 7;
-const R_X86_64_RELATIVE: u32 = 8;
+
+/// The dynamic relocation types the analysis needs: `(GLOB_DAT, JUMP_SLOT, RELATIVE)`.
+const fn reloc_types(arch: Arch) -> (u32, u32, u32) {
+    match arch {
+        Arch::X86_64 => (6, 7, 8),
+        Arch::Aarch64 => (0x401, 0x402, 0x403),
+    }
+}
+
+/// The instruction sets sonda analyses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    X86_64,
+    /// AArch64 (A64), little-endian.
+    Aarch64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
@@ -49,19 +62,29 @@ pub struct Binary {
     pub name: String,
     pub data: Vec<u8>,
     pub format: &'static str,
+    pub arch: Arch,
+    /// Human-readable name of `arch`: `x86-64` or `aarch64`.
     pub machine: &'static str,
     pub kind: FileKind,
     pub entry: u64,
     /// Allocated sections with an address, in address order.
     pub sections: Vec<Section>,
-    /// PLT jump slots (`R_X86_64_JUMP_SLOT`): GOT slot address to imported symbol.
+    /// PLT jump slots (`JUMP_SLOT` relocations): GOT slot address to imported symbol.
     pub jump_slots: BTreeMap<u64, String>,
-    /// Other GOT slots resolved by the dynamic linker (`R_X86_64_GLOB_DAT`).
+    /// Other GOT slots resolved by the dynamic linker (`GLOB_DAT` relocations).
     pub got_slots: BTreeMap<u64, String>,
-    /// `R_X86_64_RELATIVE`: slot address to the value it receives (base 0).
+    /// `RELATIVE` relocations: slot address to the value it receives (base 0).
     pub relative: BTreeMap<u64, u64>,
     /// Byte patches applied to `data`, by address, non-overlapping (see `patch.rs`).
     pub(crate) patches: Vec<crate::Patch>,
+}
+
+fn unsupported(file: &object::File) -> Error {
+    Error::Unsupported(format!(
+        "{:?} {:?}; only ELF64 x86-64 and little-endian AArch64 so far",
+        file.format(),
+        file.architecture()
+    ))
 }
 
 impl Binary {
@@ -74,9 +97,15 @@ impl Binary {
 
     pub fn parse(name: String, data: Vec<u8>) -> Result<Self> {
         let file = object::File::parse(&*data)?;
-        if file.architecture() != Architecture::X86_64 || !matches!(file, object::File::Elf64(_)) {
-            return Err(Error::Unsupported(format!("{:?} {:?}; only ELF64 x86-64 so far", file.format(), file.architecture())));
+        let (arch, machine) = match file.architecture() {
+            Architecture::X86_64 => (Arch::X86_64, "x86-64"),
+            Architecture::Aarch64 if file.endianness() == object::Endianness::Little => (Arch::Aarch64, "aarch64"),
+            _ => return Err(unsupported(&file)),
+        };
+        if !matches!(file, object::File::Elf64(_)) {
+            return Err(unsupported(&file));
         }
+        let (glob_dat, jump_slot, relative_type) = reloc_types(arch);
         let kind = match file.kind() {
             ObjectKind::Executable => FileKind::Executable,
             ObjectKind::Dynamic => FileKind::Dynamic,
@@ -115,17 +144,17 @@ impl Binary {
                     Some(sym.name().ok()?.to_owned())
                 };
                 match r_type.0 {
-                    R_X86_64_JUMP_SLOT => {
+                    t if t == jump_slot => {
                         if let Some(n) = symbol_name() {
                             jump_slots.insert(slot, n);
                         }
                     }
-                    R_X86_64_GLOB_DAT => {
+                    t if t == glob_dat => {
                         if let Some(n) = symbol_name() {
                             got_slots.insert(slot, n);
                         }
                     }
-                    R_X86_64_RELATIVE => {
+                    t if t == relative_type => {
                         relative.insert(slot, reloc.addend() as u64);
                     }
                     _ => {}
@@ -136,7 +165,8 @@ impl Binary {
         Ok(Self {
             name,
             format: "ELF64",
-            machine: "x86-64",
+            arch,
+            machine,
             kind,
             entry,
             sections,

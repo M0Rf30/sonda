@@ -1,5 +1,6 @@
-//! x86-64 decoding and formatting with iced-x86, in objdump's Intel syntax (`QWORD PTR`, `0x`
-//! hex, no space after commas) with names in place of addresses where sonda knows one.
+//! Decoding and formatting. x86-64 goes through iced-x86, in objdump's Intel syntax (`QWORD PTR`,
+//! `0x` hex, no space after commas); AArch64 lives in [`arm64`](crate::arm64). Branch targets
+//! show sonda's names in place of addresses where it knows one.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,6 +9,9 @@ use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, MemorySizeOptions, OpKind,
     Register, SymbolResolver, SymbolResult,
 };
+
+use crate::arm64;
+use crate::binary::{Arch, Binary};
 
 /// How an instruction moves control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +25,7 @@ pub enum Flow {
     /// Conditional jump to `target`, else falls through.
     Branch(u64),
     Return,
-    /// `ud2`, `hlt`, interrupts: execution doesn't continue here.
+    /// `ud2`, `hlt`, interrupts, `brk`, `udf`: execution doesn't continue here.
     Stop,
 }
 
@@ -49,13 +53,59 @@ pub struct Insn {
     pub mnemonic: String,
     pub operands: String,
     pub flow: Flow,
-    /// The address an rip-relative memory operand or `lea` points at.
+    /// The address an rip-relative memory operand or `lea` points at; on AArch64 the address
+    /// `adr`, a literal load or an `adrp`-based `add`/load/store resolves to.
     pub mem_ref: Option<u64>,
 }
 
 impl Insn {
     pub fn end(&self) -> u64 {
         self.addr + self.bytes.len() as u64
+    }
+}
+
+/// An instruction as analysis sees it: where it is, how it moves control and what it references.
+/// The raw instruction is kept for the architecture-specific passes (jump tables, formatting).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Decoded {
+    pub ip: u64,
+    pub len: u8,
+    pub flow: Flow,
+    pub mem_ref: Option<u64>,
+    pub raw: Raw,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Raw {
+    X86(Instruction),
+    /// The instruction word.
+    A64(u32),
+}
+
+impl Decoded {
+    pub fn next_ip(&self) -> u64 {
+        self.ip + u64::from(self.len)
+    }
+
+    pub fn x86(&self) -> Option<&Instruction> {
+        match &self.raw {
+            Raw::X86(i) => Some(i),
+            Raw::A64(_) => None,
+        }
+    }
+}
+
+/// Decodes `bytes` mapped at `addr` until they run out (or, on x86-64, stop making sense).
+pub(crate) fn decode<'a>(bin: &'a Binary, bytes: &'a [u8], addr: u64) -> Box<dyn Iterator<Item = Decoded> + 'a> {
+    match bin.arch {
+        Arch::X86_64 => Box::new(decode_x86(bytes, addr).map(|i| Decoded {
+            ip: i.ip(),
+            len: i.len() as u8,
+            flow: flow_of(&i),
+            mem_ref: mem_ref_of(&i),
+            raw: Raw::X86(i),
+        })),
+        Arch::Aarch64 => Box::new(arm64::decode(bin, bytes, addr)),
     }
 }
 
@@ -99,8 +149,8 @@ pub(crate) fn address_into(i: &Instruction, reg: Register) -> Option<u64> {
     }
 }
 
-/// Decodes `bytes` mapped at `addr` until they run out.
-pub(crate) fn decode(bytes: &[u8], addr: u64) -> impl Iterator<Item = Instruction> + '_ {
+/// Decodes x86-64 `bytes` mapped at `addr` until they run out.
+pub(crate) fn decode_x86(bytes: &[u8], addr: u64) -> impl Iterator<Item = Instruction> + '_ {
     Decoder::with_ip(64, bytes, addr, DecoderOptions::NONE).into_iter().take_while(|i| !i.is_invalid())
 }
 
@@ -116,12 +166,31 @@ impl SymbolResolver for Names {
     }
 }
 
+/// Formats decoded instructions of either architecture.
 pub(crate) struct Printer {
-    fmt: IntelFormatter,
+    x86: X86Printer,
+    a64: arm64::Printer,
 }
 
 impl Printer {
     pub fn new(names: Arc<BTreeMap<u64, String>>) -> Self {
+        Self { x86: X86Printer::new(names.clone()), a64: arm64::Printer::new(names) }
+    }
+
+    pub fn insn(&mut self, d: &Decoded, bytes: &[u8]) -> Insn {
+        match &d.raw {
+            Raw::X86(i) => self.x86.insn(i, bytes),
+            Raw::A64(word) => self.a64.insn(d, *word, bytes),
+        }
+    }
+}
+
+struct X86Printer {
+    fmt: IntelFormatter,
+}
+
+impl X86Printer {
+    fn new(names: Arc<BTreeMap<u64, String>>) -> Self {
         let mut fmt = IntelFormatter::with_options(Some(Box::new(Names(names))), None);
         let o = fmt.options_mut();
         o.set_hex_prefix("0x");
@@ -138,7 +207,7 @@ impl Printer {
         Self { fmt }
     }
 
-    pub fn insn(&mut self, i: &Instruction, bytes: &[u8]) -> Insn {
+    fn insn(&mut self, i: &Instruction, bytes: &[u8]) -> Insn {
         let mut mnemonic = String::new();
         let mut operands = String::new();
         self.fmt.format_mnemonic(i, &mut mnemonic);

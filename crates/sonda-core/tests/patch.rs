@@ -1,6 +1,6 @@
 //! The patch model on the stripped licchk sample.
 
-use sonda_core::{Analysis, Binary, Error, fit_patch};
+use sonda_core::{Analysis, Arch, Binary, Error, fit_patch};
 
 const SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../design/sample/licchk.stripped");
 
@@ -57,7 +57,7 @@ fn patch_insns_covers_whole_instructions_and_pads_with_nops() {
     let too_long = vec![0x90; total + 5];
     assert!(matches!(bin.patch_insns(&f.insns[..2], &too_long), Err(Error::PatchOverflow { overflow: 5 })));
     assert!(matches!(bin.patch_insns(&[f.insns[0].clone(), f.insns[2].clone()], &[0x90]), Err(Error::Patch(_))));
-    assert_eq!(fit_patch(4, &[1]).unwrap(), [1, 0x90, 0x90, 0x90]);
+    assert_eq!(fit_patch(Arch::X86_64, 4, &[1]).unwrap(), [1, 0x90, 0x90, 0x90]);
 }
 
 #[test]

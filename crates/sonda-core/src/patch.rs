@@ -4,9 +4,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use crate::{Binary, Error, Insn, Result};
-
-const NOP: u8 = 0x90;
+use crate::{Arch, Binary, Error, Insn, Result};
 
 /// A modification of `new.len()` bytes at `addr`; `old` holds the original file bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,15 +32,35 @@ impl Patch {
     }
 }
 
-/// Fits `new` over `replaced` bytes of whole instructions: shorter code is padded with NOPs to
-/// exactly `replaced` bytes, longer code is an [`Error::PatchOverflow`] naming the excess.
-pub fn fit_patch(replaced: usize, new: &[u8]) -> Result<Vec<u8>> {
+impl Arch {
+    /// The encoding of this instruction set's NOP: one byte on x86-64, a 4-byte word on AArch64
+    /// (where every instruction is 4 bytes).
+    pub fn nop(self) -> &'static [u8] {
+        match self {
+            Arch::X86_64 => &[0x90],
+            Arch::Aarch64 => &[0x1f, 0x20, 0x03, 0xd5],
+        }
+    }
+}
+
+/// Fits `new` over `replaced` bytes of whole instructions: shorter code is padded with NOPs of
+/// `arch` to exactly `replaced` bytes, longer code is an [`Error::PatchOverflow`] naming the
+/// excess. Padding that is not a whole number of NOPs (AArch64 code that isn't a multiple of 4
+/// bytes) is an [`Error::Patch`].
+pub fn fit_patch(arch: Arch, replaced: usize, new: &[u8]) -> Result<Vec<u8>> {
     if new.len() > replaced {
         return Err(Error::PatchOverflow { overflow: new.len() - replaced });
     }
+    let nop = arch.nop();
+    let padding = replaced - new.len();
+    if !padding.is_multiple_of(nop.len()) {
+        return Err(Error::Patch(format!("{padding} byte(s) of padding is not a whole number of {}-byte NOPs", nop.len())));
+    }
     let mut out = Vec::with_capacity(replaced);
     out.extend_from_slice(new);
-    out.resize(replaced, NOP);
+    for _ in 0..padding / nop.len() {
+        out.extend_from_slice(nop);
+    }
     Ok(out)
 }
 
@@ -99,7 +117,7 @@ impl Binary {
             }
             next = i.end();
         }
-        let fitted = fit_patch((next - first.addr) as usize, bytes)?;
+        let fitted = fit_patch(self.arch, (next - first.addr) as usize, bytes)?;
         self.patch(first.addr, &fitted)
     }
 

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Build mockups/data.js from the real licchk sample: objdump, kuna, nm, strings, gdb."""
-import hashlib, json, os, re, subprocess
+"""Build mockups/data.js from the real licchk sample: objdump, kuna, nm, strings, gdb.
+
+`gen.py --build-arm64` instead (re)builds the AArch64 samples, licchk.arm64 and
+licchk.arm64.stripped, from licchk.c with the flags of the x86 sample (-O2 -fno-inline -fPIE).
+"""
+import hashlib, json, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, "licchk.stripped")
@@ -10,6 +14,16 @@ BASE = 0x555555554000
 
 def sh(*cmd):
     return subprocess.run(cmd, check=True, capture_output=True, text=True, cwd=HERE).stdout
+
+
+def build_arm64():
+    sh("aarch64-linux-gnu-gcc", "-O2", "-fno-inline", "-fPIE", "-pie", "-o", "licchk.arm64", "licchk.c")
+    sh("aarch64-linux-gnu-strip", "-o", "licchk.arm64.stripped", "licchk.arm64")
+
+
+if sys.argv[1:] == ["--build-arm64"]:
+    build_arm64()
+    sys.exit(0)
 
 
 # ---- functions (kuna inventory on the stripped binary) ----

@@ -14,7 +14,7 @@ emu = ["dep:sonda-emu"]
 [dependencies]
 sonda-core = { path = "../sonda-core" }
 sonda-emu = { path = "../sonda-emu", optional = true }
-objdiff-core = { version = "3.8.3", default-features = false, features = ["std", "x86"] }
+objdiff-core = { version = "3.8.3", default-features = false, features = ["std", "x86", "arm64"] }
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "write", "elf", "std"] }
 tempfile = "3"

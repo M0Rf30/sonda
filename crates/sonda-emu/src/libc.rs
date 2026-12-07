@@ -1,7 +1,5 @@
-//! The libc model behind the import stubs: arguments are read from the SysV registers/stack at the
-//! stub's `ret`, the result goes to `rax`, and the stub's own `ret` returns to the guest.
-
-use unicorn_engine::RegisterX86;
+//! The libc model behind the import stubs: arguments are read from the C ABI's registers/stack at
+//! the stub's `ret`, the result goes to the return register, and the stub's own `ret` returns to the guest.
 
 use crate::{Stop, Uc};
 
@@ -91,20 +89,18 @@ impl Imp {
     }
 }
 
-const ARG_REGS: [RegisterX86; 6] =
-    [RegisterX86::RDI, RegisterX86::RSI, RegisterX86::RDX, RegisterX86::RCX, RegisterX86::R8, RegisterX86::R9];
-
 fn fault(what: &str, addr: u64) -> Stop {
     Stop::Fault(format!("{what} at {addr:#x}"))
 }
 
-/// Integer argument `i` of the call being stubbed (`rsp` points at the return address).
+/// Integer argument `i` of the call being stubbed (`sp` is as at the call's entry).
 fn arg(uc: &Uc, i: usize) -> Result<u64, Stop> {
-    if let Some(&reg) = ARG_REGS.get(i) {
+    let isa = uc.get_data().isa;
+    if let Some(&reg) = isa.args.get(i) {
         return Ok(uc.reg_read(reg).unwrap_or(0));
     }
-    let rsp = uc.reg_read(RegisterX86::RSP).unwrap_or(0);
-    let addr = rsp + 8 + 8 * (i - ARG_REGS.len()) as u64;
+    let sp = uc.reg_read(isa.sp).unwrap_or(0);
+    let addr = sp + isa.stack_args_at() + 8 * (i - isa.args.len()) as u64;
     let mut b = [0u8; 8];
     uc.mem_read(addr, &mut b).map_err(|_| fault("stack argument read", addr))?;
     Ok(u64::from_le_bytes(b))
@@ -152,13 +148,14 @@ pub(crate) fn dispatch(uc: &mut Uc, addr: u64) {
         Some(imp) => run(uc, imp),
         None => Err(Stop::UnknownImport(name)),
     };
+    let ret = uc.get_data().isa.ret;
     match result {
         Ok(v) => {
-            let _ = uc.reg_write(RegisterX86::RAX, v);
+            let _ = uc.reg_write(ret, v);
         }
         Err(stop) => {
             if let Stop::Exit(code) = stop {
-                let _ = uc.reg_write(RegisterX86::RAX, code as u64);
+                let _ = uc.reg_write(ret, code as u64);
             }
             uc.get_data_mut().stop.get_or_insert(stop);
             let _ = uc.emu_stop();

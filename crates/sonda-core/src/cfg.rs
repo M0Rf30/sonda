@@ -7,8 +7,8 @@
 //! Unreachable blocks are kept and marked, except for the alignment padding that trails the
 //! last reachable block.
 //!
-//! Indirect jumps are resolved when they match the position-independent switch idiom of GCC
-//! and Clang on x86-64:
+//! On x86-64, indirect jumps are resolved when they match the position-independent switch idiom
+//! of GCC and Clang (AArch64 indirect jumps end their block with no successors):
 //!
 //! ```text
 //! cmp   idx, N ; ja default
@@ -25,7 +25,7 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use crate::analysis::Function;
 use crate::binary::Binary;
-use crate::disasm::{self, Flow};
+use crate::disasm::{self, Decoded, Flow, Raw};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeKind {
@@ -78,19 +78,19 @@ const IDIOM_WINDOW: usize = 48;
 const MAX_CASES: u64 = 1 << 16;
 
 /// Splits a function, given as its decoded instructions, into blocks.
-pub(crate) fn build(bin: &Binary, insns: &[Instruction], noreturn: &BTreeSet<u64>) -> Built {
+pub(crate) fn build(bin: &Binary, insns: &[Decoded], noreturn: &BTreeSet<u64>) -> Built {
     let n = insns.len();
     if n == 0 {
         return Built { blocks: Vec::new(), switches: Vec::new() };
     }
-    let ix_of = |a: u64| insns.binary_search_by_key(&a, |i| i.ip()).ok();
-    let flows: Vec<Flow> = insns.iter().map(disasm::flow_of).collect();
+    let ix_of = |a: u64| insns.binary_search_by_key(&a, |i| i.ip).ok();
+    let flows: Vec<Flow> = insns.iter().map(|i| i.flow).collect();
     let ends_noreturn = |ix: usize| match flows[ix] {
-        Flow::Call(t) => t.or_else(|| disasm::mem_ref_of(&insns[ix])).is_some_and(|a| noreturn.contains(&a)),
+        Flow::Call(t) => t.or(insns[ix].mem_ref).is_some_and(|a| noreturn.contains(&a)),
         _ => false,
     };
 
-    let lo = insns[0].ip();
+    let lo = insns[0].ip;
     let hi = insns[n - 1].next_ip();
     let mut switches = Vec::new();
     let mut leader = vec![false; n];
@@ -108,7 +108,7 @@ pub(crate) fn build(bin: &Binary, insns: &[Instruction], noreturn: &BTreeSet<u64
                     for &t in &targets {
                         leader[ix_of(t).expect("validated by jump_table")] = true;
                     }
-                    switches.push((insns[ix].ip(), targets));
+                    switches.push((insns[ix].ip, targets));
                 }
             }
             Flow::Return | Flow::Stop => {}
@@ -127,7 +127,7 @@ pub(crate) fn build(bin: &Binary, insns: &[Instruction], noreturn: &BTreeSet<u64
         .map(|(b, &first)| {
             let next = starts.get(b + 1).copied().unwrap_or(n);
             let last = next - 1;
-            let fall = || (next < n).then(|| Edge { to: insns[next].ip(), kind: EdgeKind::FallThrough });
+            let fall = || (next < n).then(|| Edge { to: insns[next].ip, kind: EdgeKind::FallThrough });
             let to = |t: u64, kind| ix_of(t).map(|_| Edge { to: t, kind });
             let mut succs = Vec::new();
             match flows[last] {
@@ -137,14 +137,14 @@ pub(crate) fn build(bin: &Binary, insns: &[Instruction], noreturn: &BTreeSet<u64
                 }
                 Flow::Jump(Some(t)) => succs.extend(to(t, EdgeKind::Jump)),
                 Flow::Jump(None) => {
-                    let table = switches.iter().find(|(a, _)| *a == insns[last].ip());
+                    let table = switches.iter().find(|(a, _)| *a == insns[last].ip);
                     succs.extend(table.into_iter().flat_map(|(_, ts)| ts).map(|&t| Edge { to: t, kind: EdgeKind::Switch }));
                 }
                 Flow::Return | Flow::Stop => {}
                 Flow::Call(_) if ends_noreturn(last) => {}
                 Flow::Call(_) | Flow::Next => succs.extend(fall()),
             }
-            Block { start: insns[first].ip(), end: insns[last].next_ip(), insns: first..next, succs, reachable: false }
+            Block { start: insns[first].ip, end: insns[last].next_ip(), insns: first..next, succs, reachable: false }
         })
         .collect();
 
@@ -172,24 +172,29 @@ pub(crate) fn build(bin: &Binary, insns: &[Instruction], noreturn: &BTreeSet<u64
     Built { blocks, switches }
 }
 
-fn is_padding(i: &Instruction) -> bool {
-    match i.mnemonic() {
-        Mnemonic::Nop | Mnemonic::Int3 => true,
-        Mnemonic::Xchg => {
-            i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register()
-        }
-        _ => false,
+fn is_padding(d: &Decoded) -> bool {
+    match &d.raw {
+        Raw::X86(i) => match i.mnemonic() {
+            Mnemonic::Nop | Mnemonic::Int3 => true,
+            Mnemonic::Xchg => {
+                i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register()
+            }
+            _ => false,
+        },
+        Raw::A64(word) => *word == A64_NOP,
     }
 }
 
+const A64_NOP: u32 = 0xd503_201f;
+
 /// Targets of the table the indirect jump `insns[at]` goes through, when it follows the idiom
 /// in the module docs and every entry lands on an instruction of the function `[lo, hi)`.
-fn jump_table(bin: &Binary, insns: &[Instruction], at: usize, lo: u64, hi: u64) -> Option<Vec<u64>> {
-    let jmp = &insns[at];
+fn jump_table(bin: &Binary, insns: &[Decoded], at: usize, lo: u64, hi: u64) -> Option<Vec<u64>> {
+    let jmp = insns[at].x86()?;
     if jmp.op0_kind() != OpKind::Register {
         return None;
     }
-    let window = &insns[at.saturating_sub(IDIOM_WINDOW)..at];
+    let window: Vec<&Instruction> = insns[at.saturating_sub(IDIOM_WINDOW)..at].iter().filter_map(Decoded::x86).collect();
     let reg_op = |i: &Instruction| (i.op0_kind() == OpKind::Register).then(|| i.op0_register().full_register());
 
     // add rY, rX
@@ -199,7 +204,7 @@ fn jump_table(bin: &Binary, insns: &[Instruction], at: usize, lo: u64, hi: u64) 
         is_add.then(|| (ix, i.op1_register().full_register())).filter(|&(_, x)| x != y)
     })?;
     // movsxd rY, [rX + idx*4]
-    let load_ix = window[..add_ix].iter().rposition(|i| {
+    let load_ix = window[..add_ix].iter().rposition(|&i| {
         i.mnemonic() == Mnemonic::Movsxd
             && reg_op(i) == Some(y)
             && i.op1_kind() == OpKind::Memory
@@ -209,11 +214,11 @@ fn jump_table(bin: &Binary, insns: &[Instruction], at: usize, lo: u64, hi: u64) 
             && i.memory_displacement64() == 0
     })?;
     // lea rX, [rip + table]
-    let table = window[..load_ix].iter().rev().find_map(|i| disasm::address_into(i, x).filter(|_| i.mnemonic() == Mnemonic::Lea))?;
+    let table = window[..load_ix].iter().rev().find_map(|&i| disasm::address_into(i, x).filter(|_| i.mnemonic() == Mnemonic::Lea))?;
 
     // cmp idx, N ; ja/jae/jbe/jb: the bound on the index.
     let cases = window.windows(2).rev().find_map(|w| {
-        let (cmp, branch) = (&w[0], &w[1]);
+        let (cmp, branch) = (w[0], w[1]);
         if cmp.mnemonic() != Mnemonic::Cmp || !is_immediate(cmp.op1_kind()) {
             return None;
         }
@@ -233,7 +238,7 @@ fn jump_table(bin: &Binary, insns: &[Instruction], at: usize, lo: u64, hi: u64) 
     for entry in bytes.as_chunks::<4>().0.iter().take(cases as usize) {
         let off = i32::from_le_bytes(*entry);
         let t = table.wrapping_add_signed(i64::from(off));
-        if !(lo..hi).contains(&t) || insns.binary_search_by_key(&t, |i| i.ip()).is_err() {
+        if !(lo..hi).contains(&t) || insns.binary_search_by_key(&t, |i| i.ip).is_err() {
             return None;
         }
         targets.insert(t);

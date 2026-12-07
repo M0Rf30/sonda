@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::Value;
-use sonda_core::{Analysis, Binary, FunctionKind, XrefKind};
+use sonda_core::{Analysis, Arch, Binary, FunctionKind, XrefKind};
 
 const SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../design/sample/");
 
@@ -86,7 +86,7 @@ fn xrefs_match_objdump() {
 #[test]
 fn file_facts_and_strings() {
     let (bin, a) = load();
-    assert_eq!((bin.format, bin.machine, bin.entry), ("ELF64", "x86-64", 0x1140));
+    assert_eq!((bin.format, bin.machine, bin.arch, bin.entry), ("ELF64", "x86-64", Arch::X86_64, 0x1140));
     assert_eq!(a.function_containing(0x13a1).unwrap().name, "sub_1380");
     let usage = a.strings.iter().find(|s| s.addr == 0x2008).expect("usage string");
     assert_eq!(usage.text, "usage: %s <user> <XXXX-XXXX-XXXX-XXXX>\n");

@@ -2,11 +2,14 @@
 //!
 //! [`Emulator::new`] maps the binary at base 0 (emulated addresses equal file virtual addresses),
 //! applies its `RELATIVE` relocations, points every PLT/GOT slot at a stub and gives the guest a
-//! stack, a heap and an `fs` segment with a stack canary. Calls into imported functions land in the
+//! stack, a heap and thread-local storage with a stack canary (`fs:0x28` on x86-64, the
+//! `__stack_chk_guard` cell on AArch64). Calls into imported functions land in the
 //! stubs, which model a small subset of libc (see [`Stop::UnknownImport`] for the rest).
+//! x86-64 and AArch64 binaries are both supported, chosen by [`Binary::arch`].
 //! `stdout`/`stderr` (COPY or GLOB_DAT relocated) point at fake `FILE` objects, so stream output is split.
-//! [`Emulator::call`] then runs one function with SysV arguments and reports what it did.
+//! [`Emulator::call`] then runs one function with C-ABI arguments and reports what it did.
 
+mod isa;
 mod libc;
 mod session;
 
@@ -15,13 +18,13 @@ pub use session::EmuSession;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use sonda_core::Binary;
-use unicorn_engine::{Arch, HookType, Mode, Prot, RegisterX86, Unicorn, uc_error};
-use RegisterX86::*;
+use sonda_core::{Arch, Binary};
+use unicorn_engine::{HookType, Prot, RegisterARM64, RegisterX86, Unicorn, uc_error};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 use object::{Object, ObjectSymbol, RelocationFlags, RelocationTarget};
 
+use crate::isa::{Isa, MAX_GPRS};
 use crate::libc::Imp;
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -44,15 +47,15 @@ pub enum Error {
 
 /// Where the image is loaded; section addresses are file virtual addresses plus this.
 pub const LOAD_BASE: u64 = 0;
-/// Imports resolve to 16-byte `ret` stubs here; the first slot is the call's return address.
+/// Imports resolve to 16-byte stubs holding a `ret` here; the first slot is the call's return address.
 pub const STUB_BASE: u64 = 0x7ff0_0000_0000;
 pub const STACK_TOP: u64 = 0x7ffe_0000_0000;
 pub const STACK_SIZE: u64 = 1 << 20;
-/// Thread control block; `fs` points 0x1000 bytes into it.
+/// Thread control block; `fs` (x86-64) or `tpidr_el0` (AArch64) points 0x1000 bytes into it.
 pub const TLS_BASE: u64 = 0x7fe0_0000_0000;
 pub const HEAP_BASE: u64 = 0x6000_0000_0000;
 pub const HEAP_SIZE: u64 = 16 << 20;
-/// The stack canary at `fs:0x28`.
+/// The stack canary at `fs:0x28` and in the `__stack_chk_guard` cell.
 pub const CANARY: u64 = 0x2f1a_c3d5_9b6e_7800;
 
 /// The fake `FILE *` the guest sees as `stdout`; any other stream is treated as stderr.
@@ -62,6 +65,10 @@ pub const STDERR_FILE: u64 = TLS_BASE + 0x200;
 /// Cells holding the `FILE *` for GLOB_DAT-style `stdout`/`stderr` imports.
 const STDOUT_CELL: u64 = TLS_BASE + 0x110;
 const STDERR_CELL: u64 = TLS_BASE + 0x210;
+/// Cell the `__stack_chk_guard` import resolves to (AArch64 reads the canary through the GOT).
+const GUARD_CELL: u64 = TLS_BASE + 0x300;
+/// `CPACR_EL1.FPEN`: without it AArch64 SIMD/FP instructions trap.
+const CPACR_FPEN: u64 = 0x30_0000;
 
 const PAGE: u64 = 0x1000;
 const STUB_STRIDE: u64 = 16;
@@ -72,12 +79,7 @@ const DEFAULT_TRACE_CAP: usize = 100_000;
 const DEFAULT_STEP_CAP: usize = 100_000;
 /// Longest memory write kept per [`Step::mem`] entry.
 const MAX_STEP_MEM: u64 = 4096;
-const GPRS: [(&str, RegisterX86); 16] = [
-    ("rax", RAX), ("rbx", RBX), ("rcx", RCX), ("rdx", RDX), ("rsi", RSI), ("rdi", RDI), ("rbp", RBP), ("rsp", RSP),
-    ("r8", R8), ("r9", R9), ("r10", R10), ("r11", R11), ("r12", R12), ("r13", R13), ("r14", R14), ("r15", R15),
-];
-
-/// A SysV integer/pointer argument.
+/// An integer/pointer argument of the C ABI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Arg {
     Int(u64),
@@ -259,7 +261,7 @@ pub struct MemWrite {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
     pub addr: u64,
-    /// General-purpose registers whose value differs after the instruction (including effects of a
+    /// General-purpose registers (including the stack pointer) whose value differs after the instruction (including effects of a
     /// libc stub it called), with the new value.
     pub writes: Vec<(&'static str, u64)>,
     /// Memory written by the instruction (or the stub it called): address and the bytes now there
@@ -269,7 +271,7 @@ pub struct Step {
 
 #[derive(Clone, Debug)]
 pub struct Run {
-    /// `rax` when the run ended.
+    /// The return register (`rax`/`x0`) when the run ended.
     pub ret: u64,
     pub stop: Stop,
     /// Instructions executed in the binary (stub bodies excluded).
@@ -299,10 +301,17 @@ impl Run {
     }
 }
 
+/// Instructions between deadline checks in the code hook (reading the clock is not free).
+const TIMEOUT_CHECK_EVERY: u64 = 1024;
+
 /// Mutable state shared with the Unicorn hooks.
 pub(crate) struct State {
+    pub(crate) isa: &'static Isa,
     stubs: Vec<(String, Option<Imp>)>,
     budget: u64,
+    /// When the current run times out. Enforced here rather than by Unicorn's own timeout,
+    /// whose watchdog thread spuriously stops runs when several engines run at once.
+    deadline: Option<Instant>,
     pub(crate) insns: u64,
     trace_cap: usize,
     trace: Vec<u64>,
@@ -316,14 +325,14 @@ pub(crate) struct State {
     record: bool,
     step_cap: usize,
     steps: Vec<Step>,
-    cur: Option<(u64, [u64; 16])>,
+    cur: Option<(u64, [u64; MAX_GPRS])>,
     pending_mem: Vec<(u64, u64)>,
     insn_cache: HashMap<u64, InsnInfo>,
-    /// Shadow call stack: one frame per active `call`, outermost first (see [`Emulator::backtrace`]).
+    /// Shadow call stack: one frame per active call, outermost first (see [`Emulator::backtrace`]).
     frames: Vec<Frame>,
-    /// Return address of a `call` just executed; becomes a frame at the next instruction hook.
+    /// Return address of a call just executed; becomes a frame at the next instruction hook.
     pending_call: Option<u64>,
-    /// A `ret` was just executed; its frame is popped at the next instruction hook.
+    /// A return was just executed; its frame is popped at the next instruction hook.
     pending_ret: bool,
     /// Whether breakpoints and depth limits apply (interactive session, not [`Emulator::call`]).
     interactive: bool,
@@ -439,15 +448,27 @@ impl State {
 
 pub(crate) type Uc<'a> = Unicorn<'a, State>;
 
-fn snapshot(uc: &Uc) -> [u64; 16] {
-    GPRS.map(|(_, r)| uc.reg_read(r).unwrap_or(0))
+fn snapshot(uc: &Uc) -> [u64; MAX_GPRS] {
+    let mut out = [0; MAX_GPRS];
+    for (v, &(_, r)) in out.iter_mut().zip(uc.get_data().isa.gprs) {
+        *v = uc.reg_read(r).unwrap_or(0);
+    }
+    out
 }
 
 /// Closes the step opened by the previous instruction hook, if any.
 fn finish_step(uc: &mut Uc) {
     let Some((addr, before)) = uc.get_data_mut().cur.take() else { return };
     let after = snapshot(uc);
-    let writes = GPRS.iter().zip(before.iter().zip(&after)).filter(|(_, (b, a))| b != a).map(|(&(n, _), (_, &a))| (n, a)).collect();
+    let writes = uc
+        .get_data()
+        .isa
+        .gprs
+        .iter()
+        .zip(before.iter().zip(&after))
+        .filter(|(_, (b, a))| b != a)
+        .map(|(&(n, _), (_, &a))| (n, a))
+        .collect();
     let ranges = std::mem::take(&mut uc.get_data_mut().pending_mem);
     let mem = ranges.into_iter().filter_map(|(a, l)| Some((a, uc.mem_read_as_vec(a, l.min(MAX_STEP_MEM) as usize).ok()?))).collect();
     uc.get_data_mut().steps.push(Step { addr, writes, mem });
@@ -458,20 +479,37 @@ fn insn_info(uc: &mut Uc, addr: u64) -> InsnInfo {
     if let Some(&v) = uc.get_data().insn_cache.get(&addr) {
         return v;
     }
-    let bytes = uc.mem_read_as_vec(addr, 15).or_else(|_| uc.mem_read_as_vec(addr, (PAGE - (addr & (PAGE - 1))).min(15) as usize));
-    let v = bytes.map_or(InsnInfo { len: 1, kind: Kind::Other, indirect: false }, |b| {
-        let insn = Decoder::with_ip(64, &b, addr, DecoderOptions::NONE).decode();
-        let flow = insn.flow_control();
-        InsnInfo {
-            len: insn.len() as u8,
-            kind: match flow {
-                FlowControl::Call | FlowControl::IndirectCall => Kind::Call,
-                FlowControl::Return => Kind::Ret,
-                _ => Kind::Other,
-            },
-            indirect: matches!(flow, FlowControl::IndirectCall | FlowControl::IndirectBranch),
+    let other = InsnInfo { len: 1, kind: Kind::Other, indirect: false };
+    let v = match uc.get_data().isa.arch {
+        Arch::X86_64 => {
+            let bytes =
+                uc.mem_read_as_vec(addr, 15).or_else(|_| uc.mem_read_as_vec(addr, (PAGE - (addr & (PAGE - 1))).min(15) as usize));
+            bytes.map_or(other, |b| {
+                let insn = Decoder::with_ip(64, &b, addr, DecoderOptions::NONE).decode();
+                let flow = insn.flow_control();
+                InsnInfo {
+                    len: insn.len() as u8,
+                    kind: match flow {
+                        FlowControl::Call | FlowControl::IndirectCall => Kind::Call,
+                        FlowControl::Return => Kind::Ret,
+                        _ => Kind::Other,
+                    },
+                    indirect: matches!(flow, FlowControl::IndirectCall | FlowControl::IndirectBranch),
+                }
+            })
         }
-    });
+        Arch::Aarch64 => uc.mem_read_as_vec(addr, 4).map_or(InsnInfo { len: 4, ..other }, |b| {
+            let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let (kind, indirect) = match w {
+                _ if w & 0xfc00_0000 == 0x9400_0000 => (Kind::Call, false), // bl
+                _ if w & 0xffff_fc1f == 0xd63f_0000 || w & 0xfeff_f800 == 0xd63f_0800 => (Kind::Call, true), // blr, blra*
+                _ if w & 0xffff_fc1f == 0xd65f_0000 || w & 0xffff_fbff == 0xd65f_0bff => (Kind::Ret, false), // ret, reta*
+                _ if w & 0xffff_fc1f == 0xd61f_0000 || w & 0xfeff_f800 == 0xd61f_0800 => (Kind::Other, true), // br, bra*
+                _ => (Kind::Other, false),
+            };
+            InsnInfo { len: 4, kind, indirect }
+        }),
+    };
     uc.get_data_mut().insn_cache.insert(addr, v);
     v
 }
@@ -485,6 +523,7 @@ pub struct Emulator {
     record: bool,
     /// An interactive run started by [`start`](Self::start) can still be resumed.
     running: bool,
+    isa: &'static Isa,
 }
 
 /// What one stepping command did (see [`Emulator::step`]).
@@ -494,7 +533,7 @@ pub enum EmuEvent {
     Step(u64),
     /// A breakpoint at this address was reached.
     Breakpoint(u64),
-    /// The started function returned; the value is `rax` (a C `int` is in the low 32 bits).
+    /// The started function returned; the value is `rax`/`x0` (a C `int` is in the low 32 bits).
     Returned(u64),
     /// The run ended or hit a limit; only [`Stop::Budget`] and [`Stop::Timeout`] can be resumed.
     Stopped(Stop),
@@ -511,12 +550,15 @@ fn page_up(a: u64) -> u64 {
 impl Emulator {
     /// Maps `bin`, applies its relocations and prepares the stack, heap, `fs` and import stubs.
     pub fn new(bin: &Binary) -> Result<Self> {
+        let isa = Isa::of(bin.arch);
         let mut uc = Unicorn::new_with_data(
-            Arch::X86,
-            Mode::MODE_64,
+            isa.uc_arch,
+            isa.uc_mode,
             State {
+                isa,
                 stubs: Vec::new(),
                 budget: DEFAULT_BUDGET,
+                deadline: None,
                 insns: 0,
                 trace_cap: DEFAULT_TRACE_CAP,
                 trace: Vec::new(),
@@ -592,6 +634,10 @@ impl Emulator {
                     uc.mem_write(LOAD_BASE + slot, &STDERR_CELL.to_le_bytes())?;
                     continue;
                 }
+                "__stack_chk_guard" => {
+                    uc.mem_write(LOAD_BASE + slot, &GUARD_CELL.to_le_bytes())?;
+                    continue;
+                }
                 _ => {}
             }
             let addr = *stub_of.entry(name.as_str()).or_insert_with(|| {
@@ -603,7 +649,7 @@ impl Emulator {
         let stub_len = page_up(STUB_STRIDE * (stubs.len() as u64 + 1));
         uc.mem_map(STUB_BASE, stub_len, Prot::ALL)?;
         for i in 0..=stubs.len() as u64 {
-            uc.mem_write(STUB_BASE + i * STUB_STRIDE, &[0xc3])?;
+            uc.mem_write(STUB_BASE + i * STUB_STRIDE, isa.ret_insn)?;
         }
         uc.get_data_mut().stubs = stubs;
 
@@ -614,6 +660,7 @@ impl Emulator {
         let fs = TLS_BASE + PAGE;
         uc.mem_write(fs, &fs.to_le_bytes())?;
         uc.mem_write(fs + 0x28, &CANARY.to_le_bytes())?;
+        uc.mem_write(GUARD_CELL, &CANARY.to_le_bytes())?;
         uc.mem_write(STDOUT_CELL, &STDOUT_FILE.to_le_bytes())?;
         uc.mem_write(STDERR_CELL, &STDERR_FILE.to_le_bytes())?;
         // COPY-relocated `stdout`/`stderr` objects (the binary's own bss copy of the libc `FILE *`).
@@ -621,11 +668,12 @@ impl Emulator {
             && let Some(relocs) = file.dynamic_relocations()
         {
             for (addr, reloc) in relocs {
-                let (RelocationFlags::Elf { r_type: object::elf::R_X86_64_COPY }, RelocationTarget::Symbol(idx)) =
-                    (reloc.flags(), reloc.target())
-                else {
+                let (RelocationFlags::Elf { r_type }, RelocationTarget::Symbol(idx)) = (reloc.flags(), reloc.target()) else {
                     continue;
                 };
+                if r_type != isa.copy_reloc {
+                    continue;
+                }
                 let Some(name) = file.symbol_by_index(idx).ok().and_then(|s| s.name().ok().map(base_name)) else { continue };
                 let ptr = match name.as_str() {
                     "stdout" => STDOUT_FILE,
@@ -635,7 +683,13 @@ impl Emulator {
                 uc.mem_write(LOAD_BASE + addr, &ptr.to_le_bytes())?;
             }
         }
-        uc.reg_write(RegisterX86::FS_BASE, fs)?;
+        match isa.arch {
+            Arch::X86_64 => uc.reg_write(RegisterX86::FS_BASE, fs)?,
+            Arch::Aarch64 => {
+                uc.reg_write(RegisterARM64::TPIDR_EL0, fs)?;
+                uc.reg_write(RegisterARM64::CPACR_EL1, CPACR_FPEN)?;
+            }
+        }
 
         // Hooks: execution trace/budget over the image, import dispatch over the stubs, write tracking.
         uc.add_code_hook(lo, hi.max(lo + 1) - 1, |uc, addr, _| {
@@ -648,6 +702,11 @@ impl Emulator {
             }
             if s.insns >= s.budget {
                 s.stop.get_or_insert(Stop::Budget);
+                let _ = uc.emu_stop();
+                return;
+            }
+            if s.insns.is_multiple_of(TIMEOUT_CHECK_EVERY) && s.deadline.is_some_and(|d| Instant::now() >= d) {
+                s.stop.get_or_insert(Stop::Timeout);
                 let _ = uc.emu_stop();
                 return;
             }
@@ -692,7 +751,12 @@ impl Emulator {
             true
         })?;
 
-        Ok(Self { uc, budget: DEFAULT_BUDGET, timeout: DEFAULT_TIMEOUT, trace_cap: DEFAULT_TRACE_CAP, step_cap: DEFAULT_STEP_CAP, record: false, running: false })
+        Ok(Self { uc, budget: DEFAULT_BUDGET, timeout: DEFAULT_TIMEOUT, trace_cap: DEFAULT_TRACE_CAP, step_cap: DEFAULT_STEP_CAP, record: false, running: false, isa })
+    }
+
+    /// When a run starting now times out; none for a zero timeout.
+    fn deadline(&self) -> Option<Instant> {
+        (!self.timeout.is_zero()).then(|| Instant::now() + self.timeout)
     }
 
     /// Instruction budget per [`call`](Self::call) (default 1,000,000).
@@ -766,22 +830,29 @@ impl Emulator {
             });
         }
 
-        const REGS: [RegisterX86; 6] =
-            [RegisterX86::RDI, RegisterX86::RSI, RegisterX86::RDX, RegisterX86::RCX, RegisterX86::R8, RegisterX86::R9];
-        for (reg, v) in REGS.iter().zip(&values) {
-            self.uc.reg_write(*reg, *v)?;
+        let isa = self.isa;
+        self.uc.reg_write(isa.ret, 0)?;
+        for (&reg, v) in isa.args.iter().zip(&values) {
+            self.uc.reg_write(reg, *v)?;
         }
-        let on_stack = values.get(REGS.len()..).unwrap_or(&[]);
+        let on_stack = values.get(isa.args.len()..).unwrap_or(&[]);
         let area = (on_stack.len() as u64 * 8).next_multiple_of(16);
         let base = STACK_TOP - PAGE - area;
         for (i, v) in on_stack.iter().enumerate() {
             self.uc.mem_write(base + i as u64 * 8, &v.to_le_bytes())?;
         }
-        let rsp = base - 8;
-        self.uc.mem_write(rsp, &STUB_BASE.to_le_bytes())?;
-        self.uc.reg_write(RegisterX86::RSP, rsp)?;
-        self.uc.reg_write(RegisterX86::RAX, 0)?;
-        self.uc.reg_write(RegisterX86::RIP, func)?;
+        let sp = match isa.link {
+            Some(link) => {
+                self.uc.reg_write(link, STUB_BASE)?;
+                base
+            }
+            None => {
+                self.uc.mem_write(base - 8, &STUB_BASE.to_le_bytes())?;
+                base - 8
+            }
+        };
+        self.uc.reg_write(isa.sp, sp)?;
+        self.uc.reg_write(isa.pc, func)?;
         {
             let s = self.uc.get_data_mut();
             s.frames.clear();
@@ -801,9 +872,9 @@ impl Emulator {
     /// not be set up.
     pub fn call(&mut self, func: u64, args: &[Arg]) -> Result<Run> {
         let values = self.prepare(func, args, false)?;
-        let started = Instant::now();
-        let outcome = self.uc.emu_start(func, STUB_BASE, self.timeout.as_micros() as u64, 0);
-        let rip = self.uc.reg_read(RegisterX86::RIP).unwrap_or(0);
+        self.uc.get_data_mut().deadline = self.deadline();
+        let outcome = self.uc.emu_start(func, STUB_BASE, 0, 0);
+        let rip = self.pc();
         finish_step(&mut self.uc);
 
         let s = self.uc.get_data_mut();
@@ -811,7 +882,6 @@ impl Emulator {
             (Some(stop), _) => stop,
             (None, Err(e)) => Stop::Fault(format!("{e} at {rip:#x}")),
             (None, Ok(())) if rip == STUB_BASE => Stop::Returned,
-            (None, Ok(())) if started.elapsed() >= self.timeout => Stop::Timeout,
             (None, Ok(())) => Stop::Budget,
         };
         let run = Run {
@@ -826,7 +896,7 @@ impl Emulator {
             steps: std::mem::take(&mut s.steps),
             indirect: std::mem::take(&mut s.indirect),
         };
-        let ret = self.uc.reg_read(RegisterX86::RAX)?;
+        let ret = self.uc.reg_read(self.isa.ret)?;
         Ok(Run { ret, ..run })
     }
 
@@ -873,6 +943,7 @@ impl Emulator {
             return Err(Error::NotRunning);
         }
         let pc = self.pc();
+        let deadline = if count == 0 { self.deadline() } else { None };
         {
             let s = self.uc.get_data_mut();
             s.insns = 0;
@@ -881,9 +952,9 @@ impl Emulator {
             s.hit = Hit::None;
             s.first = skip_bp;
             s.until_depth = until_depth;
+            s.deadline = deadline;
         }
-        let started = Instant::now();
-        let outcome = self.uc.emu_start(pc, STUB_BASE, self.timeout.as_micros() as u64, count);
+        let outcome = self.uc.emu_start(pc, STUB_BASE, 0, count);
         let rip = self.pc();
         finish_step(&mut self.uc);
         let s = self.uc.get_data_mut();
@@ -894,7 +965,7 @@ impl Emulator {
             ev
         };
         if let Some(stop) = stop {
-            if matches!(stop, Stop::Budget) {
+            if matches!(stop, Stop::Budget | Stop::Timeout) {
                 return Ok(EmuEvent::Stopped(stop));
             }
             return Ok(ended(self, EmuEvent::Stopped(stop)));
@@ -903,12 +974,11 @@ impl Emulator {
             Hit::Breakpoint => EmuEvent::Breakpoint(rip),
             Hit::Depth => EmuEvent::Step(rip),
             Hit::None if rip == STUB_BASE => {
-                let ret = self.uc.reg_read(RegisterX86::RAX)?;
+                let ret = self.uc.reg_read(self.isa.ret)?;
                 ended(self, EmuEvent::Returned(ret))
             }
             Hit::None => match outcome {
                 Err(e) => ended(self, EmuEvent::Stopped(Stop::Fault(format!("{e} at {rip:#x}")))),
-                Ok(()) if count == 0 && started.elapsed() >= self.timeout => EmuEvent::Stopped(Stop::Timeout),
                 Ok(()) => EmuEvent::Step(rip),
             },
         })
@@ -943,25 +1013,22 @@ impl Emulator {
 
     /// The address of the next instruction to run.
     pub fn pc(&self) -> u64 {
-        self.uc.reg_read(RegisterX86::RIP).unwrap_or(0)
+        self.uc.reg_read(self.isa.pc).unwrap_or(0)
     }
 
-    /// Sets a register by its [`regs`](Self::regs) name (`rax`..`r15`, `rip`, `eflags`).
+    /// Sets a register by its [`regs`](Self::regs) name (`rax`..`r15`, `rip`, `eflags` on x86-64;
+    /// `x0`..`x30`, `sp`, `pc`, `nzcv` on AArch64).
     pub fn set_reg(&mut self, name: &str, value: u64) -> Result<()> {
-        let reg = match name {
-            "rip" => RIP,
-            "eflags" => EFLAGS,
-            _ => GPRS.iter().find(|(n, _)| *n == name).map(|&(_, r)| r).ok_or_else(|| Error::Arg(format!("unknown register {name}")))?,
-        };
+        let reg = self.isa.reg(name).ok_or_else(|| Error::Arg(format!("unknown register {name}")))?;
         Ok(self.uc.reg_write(reg, value)?)
     }
 
-    /// Up to `n` quadwords from `rsp` upward as `(address, value)`; stops at unmapped memory.
+    /// Up to `n` quadwords from the stack pointer upward as `(address, value)`; stops at unmapped memory.
     pub fn stack(&self, n: usize) -> Vec<(u64, u64)> {
-        let rsp = self.uc.reg_read(RSP).unwrap_or(0);
+        let sp = self.uc.reg_read(self.isa.sp).unwrap_or(0);
         (0..n as u64)
             .map_while(|i| {
-                let addr = rsp.checked_add(i * 8)?;
+                let addr = sp.checked_add(i * 8)?;
                 let b = self.uc.mem_read_as_vec(addr, 8).ok()?;
                 Some((addr, u64::from_le_bytes(b.try_into().ok()?)))
             })
@@ -996,32 +1063,10 @@ impl Emulator {
         .into_owned())
     }
 
-    /// The general-purpose registers, `rip` and `eflags` as they are now (after the last run).
+    /// The general-purpose registers (with the stack pointer), then the program counter and flags
+    /// (`rip`, `eflags` / `pc`, `nzcv`) as they are now (after the last run).
     pub fn regs(&self) -> Vec<(&'static str, u64)> {
-        use RegisterX86::*;
-        [
-            ("rax", RAX),
-            ("rbx", RBX),
-            ("rcx", RCX),
-            ("rdx", RDX),
-            ("rsi", RSI),
-            ("rdi", RDI),
-            ("rbp", RBP),
-            ("rsp", RSP),
-            ("r8", R8),
-            ("r9", R9),
-            ("r10", R10),
-            ("r11", R11),
-            ("r12", R12),
-            ("r13", R13),
-            ("r14", R14),
-            ("r15", R15),
-            ("rip", RIP),
-            ("eflags", EFLAGS),
-        ]
-        .into_iter()
-        .map(|(n, r)| (n, self.uc.reg_read(r).unwrap_or(0)))
-        .collect()
+        self.isa.gprs.iter().chain(self.isa.extra).map(|&(n, r)| (n, self.uc.reg_read(r).unwrap_or(0))).collect()
     }
 }
 

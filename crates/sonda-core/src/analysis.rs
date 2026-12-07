@@ -10,9 +10,10 @@ use std::sync::Arc;
 
 use iced_x86::Register;
 
-use crate::binary::{Binary, Section};
+use crate::arm64;
+use crate::binary::{Arch, Binary, Section};
 use crate::cfg::{self, Block};
-use crate::disasm::{self, Flow, Insn, Printer};
+use crate::disasm::{self, Decoded, Flow, Insn, Printer};
 
 /// Imports after which execution never continues.
 const NORETURN: &[&str] = &[
@@ -65,7 +66,8 @@ impl Function {
 pub enum XrefKind {
     Call,
     Jump,
-    /// An rip-relative memory operand or `lea`.
+    /// An rip-relative memory operand or `lea`; on AArch64 `adr`, literal loads and the
+    /// `add`/load/store that completes an `adrp`.
     Data,
 }
 
@@ -113,7 +115,7 @@ impl Analysis {
     fn run_seeded(bin: &Binary, seeds: &[(u64, String)], names: &BTreeMap<u64, String>) -> Self {
         let mut starts: BTreeMap<u64, (String, FunctionKind)> = BTreeMap::new();
         plt_entries(bin, &mut starts);
-        let mut roots = roots(bin);
+        let mut roots = roots(bin, &starts);
         roots.extend(seeds.iter().cloned());
         for (addr, name) in &roots {
             starts.entry(*addr).or_insert((name.clone(), FunctionKind::Code));
@@ -143,11 +145,11 @@ impl Analysis {
             }
         }
         let bounds = bounds(bin, &starts);
-        let raw: Vec<(u64, u64, Vec<iced_x86::Instruction>)> = bounds
+        let raw: Vec<(u64, u64, Vec<Decoded>)> = bounds
             .iter()
             .map(|&(addr, end)| {
                 let bytes = bin.bytes_at(addr).map_or(&[][..], |b| &b[..(end - addr) as usize]);
-                (addr, end, disasm::decode(bytes, addr).collect())
+                (addr, end, disasm::decode(bin, bytes, addr).collect())
             })
             .collect();
 
@@ -173,16 +175,15 @@ impl Analysis {
                 }
             }
             for i in insns {
-                let flow = disasm::flow_of(i);
-                if let Some(t) = flow.target() {
-                    let kind = if matches!(flow, Flow::Call(_)) { XrefKind::Call } else { XrefKind::Jump };
-                    xrefs.push(Xref { from: i.ip(), to: t, kind });
+                if let Some(t) = i.flow.target() {
+                    let kind = if matches!(i.flow, Flow::Call(_)) { XrefKind::Call } else { XrefKind::Jump };
+                    xrefs.push(Xref { from: i.ip, to: t, kind });
                     if kind == XrefKind::Jump && (*addr..*end).contains(&t) && t != *addr {
                         names.entry(t).or_insert_with(|| format!("loc_{t:x}"));
                     }
                 }
-                if let Some(m) = disasm::mem_ref_of(i) {
-                    xrefs.push(Xref { from: i.ip(), to: m, kind: XrefKind::Data });
+                if let Some(m) = i.mem_ref {
+                    xrefs.push(Xref { from: i.ip, to: m, kind: XrefKind::Data });
                 }
             }
         }
@@ -196,7 +197,7 @@ impl Analysis {
             .map(|((addr, end, insns), built)| {
                 let bytes = bin.bytes_at(addr).unwrap_or(&[]);
                 let (name, kind) = starts[&addr].clone();
-                let insns = insns.iter().map(|i| printer.insn(i, &bytes[(i.ip() - addr) as usize..])).collect();
+                let insns = insns.iter().map(|i| printer.insn(i, &bytes[(i.ip - addr) as usize..])).collect();
                 Function { addr, size: end - addr, name, kind, insns, blocks: built.blocks }
             })
             .collect();
@@ -224,18 +225,15 @@ impl Analysis {
     }
 }
 
-/// PLT entries whose first jump goes through a `JUMP_SLOT`: imports; the `.plt` header: a thunk.
+/// PLT entries whose jump goes through a `JUMP_SLOT`: imports; the `.plt` header: a thunk.
 fn plt_entries(bin: &Binary, starts: &mut BTreeMap<u64, (String, FunctionKind)>) {
     for s in bin.sections.iter().filter(|s| s.exec && s.name.starts_with(".plt")) {
-        for i in disasm::decode(bin.section_bytes(s), s.addr) {
-            let slot = match disasm::flow_of(&i) {
-                Flow::Jump(None) => disasm::mem_ref_of(&i),
-                _ => None,
-            };
-            let Some(name) = slot.and_then(|slot| bin.jump_slots.get(&slot)) else { continue };
-            // Entries are 16 bytes; with IBT the jump follows an endbr64.
-            let entry = s.addr + (i.ip() - s.addr) / 16 * 16;
-            starts.entry(entry).or_insert((name.clone(), FunctionKind::Import));
+        let entries = match bin.arch {
+            Arch::X86_64 => x86_plt_entries(bin, s),
+            Arch::Aarch64 => arm64::plt_entries(bin, bin.section_bytes(s), s.addr),
+        };
+        for (entry, name) in entries {
+            starts.entry(entry).or_insert((name, FunctionKind::Import));
         }
         if s.name == ".plt" && !starts.contains_key(&s.addr) {
             starts.insert(s.addr, (format!("sub_{:x}", s.addr), FunctionKind::Thunk));
@@ -243,8 +241,23 @@ fn plt_entries(bin: &Binary, starts: &mut BTreeMap<u64, (String, FunctionKind)>)
     }
 }
 
+/// `(entry, imported name)` for each x86-64 PLT stub in `s`.
+fn x86_plt_entries(bin: &Binary, s: &Section) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    for i in disasm::decode_x86(bin.section_bytes(s), s.addr) {
+        let slot = match disasm::flow_of(&i) {
+            Flow::Jump(None) => disasm::mem_ref_of(&i),
+            _ => None,
+        };
+        let Some(name) = slot.and_then(|slot| bin.jump_slots.get(&slot)) else { continue };
+        // Entries are 16 bytes; with IBT the jump follows an endbr64.
+        out.push((s.addr + (i.ip() - s.addr) / 16 * 16, name.clone()));
+    }
+    out
+}
+
 /// Code the loader or libc calls into, with Kuna's names for them.
-fn roots(bin: &Binary) -> Vec<(u64, String)> {
+fn roots(bin: &Binary, starts: &BTreeMap<u64, (String, FunctionKind)>) -> Vec<(u64, String)> {
     let mut roots = Vec::new();
     if let Some(s) = bin.section(".init") {
         roots.push((s.addr, "_DT_INIT".to_owned()));
@@ -262,7 +275,7 @@ fn roots(bin: &Binary) -> Vec<(u64, String)> {
             }
         }
     }
-    if let Some(main) = find_main(bin) {
+    if let Some(main) = find_main(bin, starts) {
         roots.push((main, "main".to_owned()));
     }
     if bin.entry != 0 {
@@ -271,11 +284,15 @@ fn roots(bin: &Binary) -> Vec<(u64, String)> {
     roots
 }
 
-/// `main` is the first argument (`rdi`) of the entry point's call to `__libc_start_main`.
-fn find_main(bin: &Binary) -> Option<u64> {
+/// `main` is the first argument (`rdi`, `x0`) of the entry point's call to `__libc_start_main`.
+fn find_main(bin: &Binary, starts: &BTreeMap<u64, (String, FunctionKind)>) -> Option<u64> {
+    if bin.arch == Arch::Aarch64 {
+        let is_start_main = |a| starts.get(&a).is_some_and(|(n, k)| *k == FunctionKind::Import && n == "__libc_start_main");
+        return arm64::find_main(bin, is_start_main);
+    }
     let bytes = bin.bytes_at(bin.entry)?;
     let mut rdi = None;
-    for i in disasm::decode(&bytes[..bytes.len().min(256)], bin.entry) {
+    for i in disasm::decode_x86(&bytes[..bytes.len().min(256)], bin.entry) {
         if let Some(v) = disasm::address_into(&i, Register::RDI) {
             rdi = Some(v);
         }
@@ -298,12 +315,11 @@ fn call_targets(bin: &Binary, start: u64, noreturn: &BTreeSet<u64>, seen: &mut B
         let Some(section) = bin.section_at(block).filter(|s| s.exec) else { continue };
         let Some(bytes) = bin.bytes_at(block) else { continue };
         let len = (section.end() - block) as usize;
-        for i in disasm::decode(&bytes[..len.min(bytes.len())], block) {
-            let flow = disasm::flow_of(&i);
-            match flow {
+        for i in disasm::decode(bin, &bytes[..len.min(bytes.len())], block) {
+            match i.flow {
                 Flow::Call(t) => {
                     calls.extend(t);
-                    let target_slot = t.or_else(|| disasm::mem_ref_of(&i));
+                    let target_slot = t.or(i.mem_ref);
                     if target_slot.is_some_and(|a| noreturn.contains(&a)) {
                         break;
                     }

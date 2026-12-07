@@ -1,13 +1,15 @@
 use std::process::Command;
 
 use object::{Object as _, ObjectSymbol as _};
+use sonda_core::Arch;
 
 use crate::{Error, Result};
 
 /// How to build the candidate. The defaults reproduce `design/sample/licchk`: `gcc -O2 -fno-inline
 /// -fPIE` links to the exact `.text` of the sample. `-ffunction-sections` is added so calls between
 /// functions of the candidate keep a relocation, as they have in the target object, instead of
-/// being resolved by the assembler; it does not change the code of a function.
+/// being resolved by the assembler; it does not change the code of a function. AArch64 targets use
+/// the same flags with `aarch64-linux-gnu-gcc`.
 #[derive(Clone, Debug)]
 pub struct CompileOpts {
     pub cc: String,
@@ -18,21 +20,34 @@ pub struct CompileOpts {
 
 impl Default for CompileOpts {
     fn default() -> Self {
+        Self::for_arch(Arch::X86_64)
+    }
+}
+
+impl CompileOpts {
+    /// The default compiler for `arch` (`bin.arch`), cross-compiling when it is not the host's.
+    pub fn for_arch(arch: Arch) -> Self {
+        let cc = match arch {
+            Arch::X86_64 => "gcc",
+            Arch::Aarch64 => "aarch64-linux-gnu-gcc",
+        };
         Self {
-            cc: "gcc".into(),
+            cc: cc.into(),
             flags: ["-O2", "-fno-inline", "-fPIE", "-ffunction-sections"]
                 .map(String::from)
                 .into(),
             func: String::new(),
         }
     }
-}
 
-impl CompileOpts {
     pub fn for_func(func: impl Into<String>) -> Self {
+        Self::for_arch_func(Arch::X86_64, func)
+    }
+
+    pub fn for_arch_func(arch: Arch, func: impl Into<String>) -> Self {
         Self {
             func: func.into(),
-            ..Self::default()
+            ..Self::for_arch(arch)
         }
     }
 }

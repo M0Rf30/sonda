@@ -7,7 +7,7 @@ use object::read::{
     File, Object as _, ObjectSection, ObjectSymbol, RelocationTarget, SymbolSection,
 };
 use object::{RelocationFlags, SectionFlags, elf};
-use sonda_core::{Binary, Section};
+use sonda_core::{Arch, Binary, Section};
 use sonda_emu::{Arg, Emulator, Run, Stop};
 
 use crate::{Error, Result};
@@ -16,9 +16,9 @@ use crate::{Error, Result};
 #[derive(Clone, Debug)]
 pub struct EquivRow {
     pub inputs: Vec<Arg>,
-    /// `rax` after the original ran.
+    /// The return register (`rax`, `x0`) after the original ran.
     pub orig_ret: u64,
-    /// `rax` after the candidate ran.
+    /// The return register after the candidate ran.
     pub cand_ret: u64,
     pub orig_stop: Stop,
     pub cand_stop: Stop,
@@ -32,7 +32,7 @@ pub struct EquivRow {
 impl EquivRow {
     /// Same return value, same way of stopping, same buffer contents and same stdout.
     ///
-    /// The full `rax` is compared: a function returning an `int` the compiler widens differently
+    /// The full return register is compared: a function returning an `int` the compiler widens differently
     /// would show up here even though the C behaves alike.
     pub fn agrees(&self) -> bool {
         self.orig_ret == self.cand_ret
@@ -153,6 +153,21 @@ impl Aux {
         j.extend_from_slice(&disp.to_le_bytes());
         j.extend_from_slice(&[0xcc, 0xcc]);
         self.push(&j);
+        self.tramps.insert(slot, at);
+        at
+    }
+
+    /// The AArch64 counterpart: `ldr x16, <slot>; ldr x16, [x16]; br x16`.
+    fn trampoline_a64(&mut self, slot: u64) -> u64 {
+        if let Some(&a) = self.tramps.get(&slot) {
+            return a;
+        }
+        let mut j = Vec::with_capacity(24);
+        for w in [0x5800_0090u32, 0xf940_0210, 0xd61f_0200, 0xd503_201f] {
+            j.extend_from_slice(&w.to_le_bytes());
+        }
+        j.extend_from_slice(&slot.to_le_bytes());
+        let at = self.push(&j);
         self.tramps.insert(slot, at);
         at
     }
@@ -292,9 +307,29 @@ fn link(
             // The address a direct (non-GOT) reference lands on: imports go through a `jmp [slot]` trampoline.
             let direct = |aux: &mut Aux| match (sym_addr, slot) {
                 (Some(a), _) => a as i64,
+                (None, Some(slot)) if bin.arch == Arch::Aarch64 => aux.trampoline_a64(slot) as i64,
                 (None, Some(slot)) => aux.trampoline(slot) as i64,
                 (None, None) => unreachable!("every symbol resolves to an address or a slot"),
             };
+            if bin.arch == Arch::Aarch64 {
+                let at = (place - base) as usize;
+                let through_got = matches!(
+                    r_type,
+                    elf::R_AARCH64_ADR_GOT_PAGE | elf::R_AARCH64_LD64_GOT_LO12_NC
+                );
+                let direct = if through_got { 0 } else { direct(&mut aux) };
+                let reloc = A64 {
+                    r_type,
+                    place,
+                    addend,
+                    sym_addr,
+                    slot,
+                    code: blob.get(at..at + 4).unwrap_or(&[]),
+                };
+                let value = a64_reloc(&reloc, &mut aux, direct)?;
+                patches.push((place - base, value));
+                continue;
+            }
             let (value, size): (i64, usize) = match r_type {
                 elf::R_X86_64_64 => (direct(&mut aux).wrapping_add(addend), 8),
                 elf::R_X86_64_32 | elf::R_X86_64_32S => {
@@ -367,4 +402,82 @@ fn link(
         write: true,
     });
     Ok((image, cand_addr))
+}
+
+/// One AArch64 relocation to apply.
+struct A64<'a> {
+    r_type: elf::RelocationType,
+    place: u64,
+    addend: i64,
+    sym_addr: Option<u64>,
+    /// The import's GOT slot.
+    slot: Option<u64>,
+    /// The instruction word at `place`.
+    code: &'a [u8],
+}
+
+/// The bytes the relocation writes at its place. `direct` is where a direct reference to the symbol
+/// lands (a trampoline for imports).
+fn a64_reloc(r: &A64, aux: &mut Aux, direct: i64) -> Result<Vec<u8>> {
+    let err = |m: String| Error::Link(m);
+    let word = || {
+        r.code.try_into().map(u32::from_le_bytes).map_err(|_| {
+            err(format!(
+                "relocation {} at {:#x} is not on an instruction",
+                r.r_type.0, r.place
+            ))
+        })
+    };
+    let page = |a: i64| a & !0xfff;
+    let adr = |w: u32, delta: i64| -> Result<Vec<u8>> {
+        let pages = delta >> 12;
+        if !(-(1 << 20)..1 << 20).contains(&pages) {
+            return Err(err(format!(
+                "page relocation at {:#x} is out of range",
+                r.place
+            )));
+        }
+        let imm = pages as u32 & 0x1f_ffff;
+        Ok((w & 0x9f00_001f | (imm & 3) << 29 | (imm >> 2) << 5)
+            .to_le_bytes()
+            .to_vec())
+    };
+    let lo12 = |w: u32, v: i64, shift: u32| {
+        (w & !(0xfff << 10) | (((v & 0xfff) >> shift) as u32) << 10)
+            .to_le_bytes()
+            .to_vec()
+    };
+    let target = direct.wrapping_add(r.addend);
+    let got = |aux: &mut Aux| match (r.slot, r.sym_addr) {
+        (Some(slot), _) => slot as i64,
+        (None, Some(a)) => aux.cell(a) as i64,
+        (None, None) => unreachable!("every symbol resolves to an address or a slot"),
+    };
+    Ok(match r.r_type {
+        elf::R_AARCH64_NONE => Vec::new(),
+        elf::R_AARCH64_ABS64 => target.to_le_bytes().to_vec(),
+        elf::R_AARCH64_PREL32 => i32::try_from(target.wrapping_sub(r.place as i64))
+            .map_err(|_| err(format!("relocation at {:#x} is out of range", r.place)))?
+            .to_le_bytes()
+            .to_vec(),
+        elf::R_AARCH64_CALL26 | elf::R_AARCH64_JUMP26 => {
+            let delta = target.wrapping_sub(r.place as i64) >> 2;
+            if !(-(1 << 25)..1 << 25).contains(&delta) {
+                return Err(err(format!("branch at {:#x} is out of range", r.place)));
+            }
+            (word()? & 0xfc00_0000 | delta as u32 & 0x03ff_ffff)
+                .to_le_bytes()
+                .to_vec()
+        }
+        elf::R_AARCH64_ADR_PREL_PG_HI21 => adr(word()?, page(target) - page(r.place as i64))?,
+        elf::R_AARCH64_ADD_ABS_LO12_NC => lo12(word()?, target, 0),
+        elf::R_AARCH64_LDST8_ABS_LO12_NC => lo12(word()?, target, 0),
+        elf::R_AARCH64_LDST16_ABS_LO12_NC => lo12(word()?, target, 1),
+        elf::R_AARCH64_LDST32_ABS_LO12_NC => lo12(word()?, target, 2),
+        elf::R_AARCH64_LDST64_ABS_LO12_NC => lo12(word()?, target, 3),
+        elf::R_AARCH64_LDST128_ABS_LO12_NC => lo12(word()?, target, 4),
+        elf::R_AARCH64_ADR_GOT_PAGE => adr(word()?, page(got(aux)) - page(r.place as i64))?,
+        elf::R_AARCH64_LD64_GOT_LO12_NC => lo12(word()?, got(aux), 3),
+        other => return Err(err(format!("unsupported relocation type {}", other.0))),
+    })
 }

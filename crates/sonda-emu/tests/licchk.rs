@@ -286,3 +286,28 @@ mod interactive {
         assert_eq!(ret as u32 as i32, -4);
     }
 }
+
+#[test]
+fn endless_loop_times_out_and_concurrent_runs_do_not() {
+    let mut looping = Binary::open(SAMPLE).unwrap();
+    looping.patch(0x1380, &[0xeb, 0xfe]).unwrap(); // jmp $
+    let mut e = Emulator::new(&looping).unwrap();
+    e.set_budget(u64::MAX);
+    e.set_timeout(std::time::Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    assert_eq!(e.call(0x1380, &[]).unwrap().stop, Stop::Timeout);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+    // Unicorn's own timeout thread used to stop a few of these early (as `Budget`).
+    let bin = Binary::open(SAMPLE).unwrap();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..100 {
+                    let r = Emulator::new(&bin).unwrap().call(0x1380, &[Arg::cstr("alice"), Arg::cstr("0000-0000-0000-0000")]).unwrap();
+                    assert_eq!(r.stop, Stop::Returned);
+                }
+            });
+        }
+    });
+}

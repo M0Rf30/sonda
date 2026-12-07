@@ -75,6 +75,16 @@ fn is_register(word: &str) -> bool {
         })
         || word.strip_prefix("xmm").or_else(|| word.strip_prefix("ymm")).is_some_and(|n| n.parse::<u8>().is_ok())
         || matches!(word, "cs" | "ds" | "es" | "fs" | "gs" | "ss")
+        || is_a64_register(word)
+}
+
+/// AArch64: `x0`–`x30`, `w0`–`w30`, SIMD `v`/`q`/`d`/`s`/`h`/`b` 0–31, and the named ones.
+fn is_a64_register(word: &str) -> bool {
+    matches!(word, "sp" | "wsp" | "xzr" | "wzr" | "lr" | "fp" | "nzcv")
+        || word
+            .strip_prefix(['x', 'w', 'v', 'q', 'd', 's', 'h', 'b'])
+            .is_some_and(|n| !n.starts_with('0') || n == "0")
+            && word[1..].parse::<u8>().is_ok_and(|n| n <= 31)
 }
 
 /// Decimal or `0x` hex, with an optional C `U`/`L` suffix.
@@ -180,6 +190,16 @@ pub fn pseudocode(line: &str, symbol: &impl Fn(&str) -> Option<Role>) -> Spans {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a64_registers() {
+        for r in ["x0", "w30", "sp", "xzr", "v31", "q0"] {
+            assert!(is_register(r), "{r}");
+        }
+        for w in ["x32", "x01", "b", "bl", "str", "sub"] {
+            assert!(!is_a64_register(w), "{w}");
+        }
+    }
 
     fn sym(w: &str) -> Option<Role> {
         match w {

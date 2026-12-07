@@ -1,4 +1,4 @@
-//! sonda's assembler: x86-64 Intel syntax through Keystone, with sonda's own names (`sub_1280`,
+//! sonda's assembler: x86-64 (Intel syntax) and AArch64 through Keystone, with sonda's own names (`sub_1280`,
 //! `loc_13bf`, imports) accepted wherever an address is.
 
 use hexpatch_keystone::{Arch, Keystone, Mode, OptionType, OptionValue};
@@ -15,18 +15,51 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Keystone's LLVM backend has process-wide state that isn't thread-safe (engines opened,
+/// used or closed on two threads at once can fail or deadlock), so every engine call holds this.
+static KEYSTONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn keystone() -> std::sync::MutexGuard<'static, ()> {
+    KEYSTONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A Keystone engine configured for one architecture.
 pub struct Assembler {
-    ks: Keystone,
+    /// Dropped (closed) under the lock, in `Drop`.
+    ks: std::mem::ManuallyDrop<Keystone>,
+}
+
+impl Drop for Assembler {
+    fn drop(&mut self) {
+        let _guard = keystone();
+        // SAFETY: `ks` is never used again after this.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.ks) };
+    }
 }
 
 impl Assembler {
     /// x86-64, Intel syntax.
     pub fn x86_64() -> Result<Self> {
+        let _guard = keystone();
         let ks = Keystone::new(Arch::X86, Mode::MODE_64).map_err(|e| Error::Init(hexpatch_keystone::error_msg(e)))?;
         ks.option(OptionType::SYNTAX, OptionValue::SYNTAX_INTEL)
             .map_err(|e| Error::Init(hexpatch_keystone::error_msg(e)))?;
-        Ok(Self { ks })
+        Ok(Self { ks: std::mem::ManuallyDrop::new(ks) })
+    }
+
+    /// AArch64 (A64), little-endian.
+    pub fn aarch64() -> Result<Self> {
+        let _guard = keystone();
+        let ks = Keystone::new(Arch::ARM64, Mode::LITTLE_ENDIAN).map_err(|e| Error::Init(hexpatch_keystone::error_msg(e)))?;
+        Ok(Self { ks: std::mem::ManuallyDrop::new(ks) })
+    }
+
+    /// The assembler for a binary's architecture.
+    pub fn for_arch(arch: sonda_core::Arch) -> Result<Self> {
+        match arch {
+            sonda_core::Arch::X86_64 => Self::x86_64(),
+            sonda_core::Arch::Aarch64 => Self::aarch64(),
+        }
     }
 
     /// Assembles `text` (statements separated by `;` or newlines) as if placed at `addr`, so
@@ -35,6 +68,7 @@ impl Assembler {
         if text.trim().is_empty() {
             return Err(Error::Empty);
         }
+        let _guard = keystone();
         let out = self
             .ks
             .asm(text.to_owned(), addr)

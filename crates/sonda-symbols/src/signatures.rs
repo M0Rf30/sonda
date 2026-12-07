@@ -5,7 +5,8 @@
 //! masked instruction bytes) are Vector35's own `warp` crate. What the crate leaves to each
 //! tool is the disassembly-dependent part: which instructions are *relocatable* (zeroed) and
 //! which are NOPs (dropped). Binary Ninja decides that on its lifted IL; [`Signer`] does the same
-//! on x86-64 operands with iced-x86, following the rules of the WARP README and of Binary
+//! on x86-64 operands with iced-x86 (on AArch64 on the instruction words and the addresses
+//! sonda's analysis resolved), following the rules of the WARP README and of Binary
 //! Ninja's plugin (`plugins/warp/src/lib.rs`), but without Binary Ninja's IL.
 //!
 //! **Compatibility with Binary Ninja's GUIDs is not claimed**: it was not verified against any
@@ -29,7 +30,7 @@ use ::warp::target::Target;
 use ::warp::{WarpFile, WarpFileHeader};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use object::{Object, ObjectSegment};
-use sonda_core::{Analysis, Binary, Function};
+use sonda_core::{Analysis, Arch, Binary, Flow, Function, Insn};
 
 pub use ::warp::signature::function::FunctionGUID;
 
@@ -41,6 +42,7 @@ const RELOCATION_THRESHOLD: u64 = 0x10000;
 
 /// Computes WARP function GUIDs for the functions of one binary.
 pub struct Signer {
+    arch: Arch,
     /// Mapped regions: constants pointing into (or near) them are addresses, so they vary with
     /// the load address or the linker's layout and are masked.
     regions: Vec<Range<u64>>,
@@ -48,15 +50,21 @@ pub struct Signer {
 
 impl Signer {
     pub fn new(bin: &Binary) -> Self {
-        // Loadable segments, except one based at 0 (a PIE's headers: everything small would
-        // look like a pointer into it); sections when that leaves nothing.
+        // Loadable segments, except on x86-64 one based at 0 (a PIE's headers: everything small
+        // would look like a pointer into it); sections when that leaves nothing. On AArch64 only
+        // addresses sonda resolved are tested, and a PIE's first segment holds the code.
         let mut regions: Vec<Range<u64>> = object::File::parse(&*bin.data)
-            .map(|f| f.segments().map(|s| s.address()..s.address() + s.size()).filter(|r| r.start != 0).collect())
+            .map(|f| {
+                f.segments()
+                    .map(|s| s.address()..s.address() + s.size())
+                    .filter(|r| r.start != 0 || bin.arch == Arch::Aarch64)
+                    .collect()
+            })
             .unwrap_or_default();
         if regions.is_empty() {
             regions = bin.sections.iter().map(|s| s.addr..s.end()).collect();
         }
-        Self { regions }
+        Self { arch: bin.arch, regions }
     }
 
     fn is_relocatable(&self, addr: u64) -> bool {
@@ -107,6 +115,62 @@ impl Signer {
         }
     }
 
+    /// Instruction words that don't count on AArch64: `nop` and `bti`.
+    fn is_ignored_a64(word: u32) -> bool {
+        word == 0xd503_201f || word & 0xffff_ff3f == 0xd503_241f
+    }
+
+    /// Whether an AArch64 instruction holds an address (`adrp`, `adr`, `b`/`bl`, literal loads, the
+    /// `add`/`ldr`/`str` that finish an `adrp` pair) that moves with the layout.
+    fn is_variant_a64(&self, word: u32, insn: &Insn) -> bool {
+        let target = if word & 0x9f00_0000 == 0x9000_0000 {
+            let imm21 = ((word >> 5) & 0x7_ffff) << 2 | (word >> 29) & 3;
+            let imm = i64::from(((imm21 << 11) as i32) >> 11) << 12;
+            Some((insn.addr & !0xfff).wrapping_add_signed(imm))
+        } else if let Flow::Call(Some(t)) | Flow::Jump(Some(t)) = insn.flow {
+            Some(t)
+        } else {
+            insn.mem_ref
+        };
+        target.is_some_and(|t| self.is_relocatable(t))
+    }
+
+    /// The bytes of the block that go into its GUID: the instructions, masked as the rules say.
+    fn block_bytes(&self, insns: &[Insn]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for insn in insns {
+            if self.arch == Arch::Aarch64 {
+                let Ok(word) = <[u8; 4]>::try_from(insn.bytes.as_slice()).map(u32::from_le_bytes) else {
+                    bytes.extend_from_slice(&insn.bytes);
+                    continue;
+                };
+                if Self::is_ignored_a64(word) {
+                    continue;
+                }
+                if self.is_variant_a64(word, insn) {
+                    bytes.resize(bytes.len() + 4, 0);
+                } else {
+                    bytes.extend_from_slice(&insn.bytes);
+                }
+                continue;
+            }
+            let decoded = Decoder::with_ip(64, &insn.bytes, insn.addr, DecoderOptions::NONE).decode();
+            if decoded.is_invalid() {
+                bytes.extend_from_slice(&insn.bytes);
+                continue;
+            }
+            if Self::is_ignored(&decoded) {
+                continue;
+            }
+            if self.is_variant(&decoded) {
+                bytes.resize(bytes.len() + insn.bytes.len(), 0);
+            } else {
+                bytes.extend_from_slice(&insn.bytes);
+            }
+        }
+        bytes
+    }
+
     /// The function's GUID, or `None` when it has no code.
     pub fn function_guid(&self, f: &Function) -> Option<FunctionGUID> {
         let mut blocks: Vec<_> = f.blocks.iter().filter(|b| b.reachable).collect();
@@ -122,22 +186,7 @@ impl Signer {
         let guids: Vec<BasicBlockGUID> = blocks
             .iter()
             .map(|b| {
-                let mut bytes = Vec::new();
-                for insn in &f.insns[b.insns.clone()] {
-                    let decoded = Decoder::with_ip(64, &insn.bytes, insn.addr, DecoderOptions::NONE).decode();
-                    if decoded.is_invalid() {
-                        bytes.extend_from_slice(&insn.bytes);
-                        continue;
-                    }
-                    if Self::is_ignored(&decoded) {
-                        continue;
-                    }
-                    if self.is_variant(&decoded) {
-                        bytes.resize(bytes.len() + insn.bytes.len(), 0);
-                    } else {
-                        bytes.extend_from_slice(&insn.bytes);
-                    }
-                }
+                let bytes = self.block_bytes(&f.insns[b.insns.clone()]);
                 BasicBlockGUID::from(bytes.as_slice())
             })
             .collect();
@@ -247,7 +296,11 @@ pub fn write(bin: &Binary, analysis: &Analysis, symbols: &Symbols) -> Result<Vec
         })
         .collect();
     let chunk = SignatureChunk::new(&functions).ok_or_else(|| Error::Warp("cannot build the signature chunk".into()))?;
-    let target = Target { architecture: Some("x86_64".into()), platform: Some("linux-x86_64".into()) };
+    let (architecture, platform) = match bin.arch {
+        Arch::X86_64 => ("x86_64", "linux-x86_64"),
+        Arch::Aarch64 => ("aarch64", "linux-aarch64"),
+    };
+    let target = Target { architecture: Some(architecture.into()), platform: Some(platform.into()) };
     let chunk = Chunk::new_with_target(ChunkKind::Signature(chunk), CompressionType::None, target);
     Ok(WarpFile::new(WarpFileHeader::new(), vec![chunk]).to_bytes())
 }
