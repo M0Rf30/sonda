@@ -7,14 +7,15 @@ use std::collections::{BTreeSet, HashMap};
 use gpui::{
     AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyBinding, ParentElement, Render,
     Rgba, SharedString, StatefulInteractiveElement, Styled, StyledText, Window, actions, div, px,
+    ScrollStrategy, UniformListScrollHandle, uniform_list,
 };
-use sonda_core::{Analysis, Binary, Function, FunctionKind};
+use sonda_core::{Analysis, Binary, EdgeKind, Function, FunctionKind};
 
 use sonda_decomp::{Decompiled, Kuna, Pseudocode};
 use crate::syntax::{self, Role, Spans};
 use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
 
-actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, Quit]);
+actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, Quit]);
 
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
@@ -22,6 +23,10 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("down", SelectNext, Some("Workbench")),
         KeyBinding::new("up", SelectPrevious, Some("Workbench")),
         KeyBinding::new("e", Emulate, Some("Workbench")),
+        KeyBinding::new("shift-e", EmulateWith, Some("Workbench")),
+        KeyBinding::new("a", Assemble, Some("Workbench")),
+        KeyBinding::new("ctrl-s", Save, Some("Workbench")),
+        KeyBinding::new("space", ToggleGraph, Some("Workbench")),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
 }
@@ -41,9 +46,23 @@ pub struct Workbench {
     /// How each name in code is coloured.
     roles: HashMap<String, Role>,
     decomp: Decomp,
-    /// The open file, for work that reloads it on another thread.
+    /// The file as opened.
     path: std::path::PathBuf,
+    /// What background work (Kuna, emulation) reads: `path`, or a scratch copy once patched.
+    work_path: std::path::PathBuf,
+    /// Arguments for `E` in `Arg::parse` syntax; empty means empty buffers.
+    args: String,
+    prompt: Option<Prompt>,
+    /// Result of the last save, shown in the status bar.
+    saved: Option<String>,
     emu: Emu,
+    /// Listing rows of the current function.
+    rows: Vec<Row>,
+    listing_scroll: UniformListScrollHandle,
+    /// Graph view instead of the listing (Space).
+    graph: bool,
+    /// Block layout of the current function.
+    layout: sonda_core::cfg::Layout,
     /// Index into `analysis.functions`.
     current: usize,
     sel: Selection,
@@ -69,6 +88,34 @@ impl Decomp {
     }
 }
 
+/// Name colours: functions and labels, imports.
+fn roles(analysis: &Analysis) -> HashMap<String, Role> {
+    analysis
+        .names
+        .iter()
+        .map(|(addr, name)| {
+            let import = name.ends_with("@got")
+                || analysis.function_at(*addr).is_some_and(|f| f.kind == FunctionKind::Import);
+            (name.clone(), if import { Role::Import } else { Role::Name })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PromptKind {
+    /// Arguments for emulating the current function.
+    Args,
+    /// Assembly replacing the instruction at `addr`.
+    Asm { addr: u64 },
+}
+
+/// The one-line input at the bottom of the listing.
+struct Prompt {
+    kind: PromptKind,
+    text: String,
+    error: Option<String>,
+}
+
 /// The last emulation of a function (`E`).
 enum Emu {
     Idle,
@@ -80,6 +127,11 @@ enum Emu {
 /// What one emulated call did.
 struct Emulated {
     func: u64,
+    /// The arguments as typed (empty: empty buffers).
+    args: String,
+    values: HashMap<u64, Vec<(&'static str, u64)>>,
+    /// Indirect calls and jumps taken: from, to.
+    indirect: Vec<(u64, u64)>,
     stop: String,
     insns: u64,
     ret: u64,
@@ -90,22 +142,37 @@ struct Emulated {
 
 /// Emulates `func` in a fresh emulator: pointer arguments get zeroed 256-byte buffers, so
 /// functions that fill an output buffer (like a string decryptor) can run with no setup.
-fn emulate(path: &std::path::Path, func: u64) -> Result<Emulated, String> {
+fn emulate(path: &std::path::Path, func: u64, args: &str) -> Result<Emulated, String> {
     let bin = Binary::open(path).map_err(|e| e.to_string())?;
     let mut emu = sonda_emu::Emulator::new(&bin).map_err(|e| e.to_string())?;
-    let args: Vec<sonda_emu::Arg> = (0..6).map(|_| sonda_emu::Arg::buffer(256)).collect();
-    let run = emu.call(func, &args).map_err(|e| e.to_string())?;
+    emu.set_record(true);
+    let run = if args.is_empty() {
+        let bufs: Vec<sonda_emu::Arg> = (0..6).map(|_| sonda_emu::Arg::buffer(256)).collect();
+        emu.call(func, &bufs)
+    } else {
+        emu.call_text(func, args)
+    }
+    .map_err(|e| e.to_string())?;
     let strings = sonda_emu::decoded_strings(&run, &emu);
     let stop = match &run.stop {
         sonda_emu::Stop::Returned => "returned".to_owned(),
         other => format!("{other:?}"),
     };
+    // The registers each instruction last wrote, for inline values.
+    let mut values: HashMap<u64, Vec<(&'static str, u64)>> = HashMap::new();
+    for step in &run.steps {
+        let w: Vec<_> = step.writes.iter().filter(|(r, _)| *r != "rip" && *r != "rsp" && *r != "eflags").copied().collect();
+        values.insert(step.addr, w);
+    }
     Ok(Emulated {
         func,
+        args: args.to_owned(),
         stop,
         insns: run.insns,
         ret: run.ret,
         executed: run.trace.iter().copied().collect(),
+        values,
+        indirect: run.indirect.clone(),
         strings,
         output: format!("{}{}", run.stdout, run.stderr),
     })
@@ -120,45 +187,48 @@ enum Row {
 impl Workbench {
     pub fn new(path: std::path::PathBuf, bin: Binary, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let analysis = Analysis::run(&bin);
-        let roles = analysis
-            .names
-            .iter()
-            .map(|(addr, name)| {
-                let import = name.ends_with("@got")
-                    || analysis.function_at(*addr).is_some_and(|f| f.kind == FunctionKind::Import);
-                (name.clone(), if import { Role::Import } else { Role::Name })
-            })
-            .collect();
         let start = analysis.function("main").or_else(|| analysis.function_containing(bin.entry));
         let current = start.and_then(|s| analysis.functions.iter().position(|f| f.addr == s.addr)).unwrap_or(0);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let decomp = match Kuna::locate() {
-            None => Decomp::Missing,
-            Some(kuna) => {
-                let version = kuna.version().unwrap_or_else(|_| "kuna".to_owned());
-                let p = path.clone();
-                cx.spawn(async move |this, cx| {
-                    let result = cx.background_executor().spawn(async move { kuna.decompile_all(&p) }).await;
-                    this.update(cx, |w, cx| w.decompiled(result, cx)).ok();
-                })
-                .detach();
-                Decomp::Running { version }
-            }
-        };
         let mut this = Self {
+            roles: roles(&analysis),
             bin,
             analysis,
-            roles,
-            decomp,
+            decomp: Decomp::Missing,
+            work_path: path.clone(),
             path,
             emu: Emu::Idle,
+            args: String::new(),
+            prompt: None,
+            saved: None,
+            rows: Vec::new(),
+            listing_scroll: UniformListScrollHandle::new(),
+            graph: false,
+            layout: Default::default(),
             current,
             sel: Selection::default(),
             focus,
         };
+        this.decompile(cx);
         this.open_function(current);
         this
+    }
+
+    /// Runs Kuna on `work_path` in the background.
+    fn decompile(&mut self, cx: &mut Context<Self>) {
+        let Some(kuna) = Kuna::locate() else {
+            self.decomp = Decomp::Missing;
+            return;
+        };
+        let version = kuna.version().unwrap_or_else(|_| "kuna".to_owned());
+        let p = self.work_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { kuna.decompile_all(&p) }).await;
+            this.update(cx, |w, cx| w.decompiled(result, cx)).ok();
+        })
+        .detach();
+        self.decomp = Decomp::Running { version };
     }
 
     fn emulate_current(&mut self, cx: &mut Context<Self>) {
@@ -167,9 +237,10 @@ impl Workbench {
             return;
         }
         self.emu = Emu::Running(func);
-        let path = self.path.clone();
+        let path = self.work_path.clone();
+        let args = self.args.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { emulate(&path, func) }).await;
+            let result = cx.background_executor().spawn(async move { emulate(&path, func, &args) }).await;
             this.update(cx, |w, cx| {
                 w.emu = match result {
                     Ok(e) => Emu::Done(Box::new(e)),
@@ -180,6 +251,113 @@ impl Workbench {
             .ok();
         })
         .detach();
+    }
+
+    /// Opens the prompt: arguments for `E`, or assembly replacing the selected instruction.
+    fn open_prompt(&mut self, kind: PromptKind) {
+        let text = match kind {
+            PromptKind::Args => self.args.clone(),
+            PromptKind::Asm { addr } => self
+                .function()
+                .insns
+                .iter()
+                .find(|i| i.addr == addr)
+                .map(|i| format!("{} {}", i.mnemonic, i.operands).trim_end().to_owned())
+                .unwrap_or_default(),
+        };
+        self.prompt = Some(Prompt { kind, text, error: None });
+    }
+
+    fn prompt_key(&mut self, ev: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(prompt) = &mut self.prompt else { return };
+        let k = &ev.keystroke;
+        match k.key.as_str() {
+            "escape" => self.prompt = None,
+            "enter" => self.submit_prompt(cx),
+            "backspace" => {
+                prompt.text.pop();
+            }
+            _ if k.modifiers.control || k.modifiers.alt => return,
+            _ => match &k.key_char {
+                Some(c) => prompt.text.push_str(c),
+                None => return,
+            },
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn submit_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.prompt.take() else { return };
+        match prompt.kind {
+            PromptKind::Args => {
+                self.args = prompt.text.trim().to_owned();
+                self.emulate_current(cx);
+            }
+            PromptKind::Asm { addr } => {
+                if let Err(error) = self.assemble_at(addr, &prompt.text, cx) {
+                    self.prompt = Some(Prompt { error: Some(error), ..prompt });
+                }
+            }
+        }
+    }
+
+    /// Assembles `text` over the instruction at `addr` (spilling into the following ones when
+    /// longer, NOP-padding when shorter), then re-analyses, re-decompiles and keeps the cursor.
+    fn assemble_at(&mut self, addr: u64, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let asm = sonda_asm::Assembler::x86_64().map_err(|e| e.to_string())?;
+        let names: HashMap<&str, u64> = self.analysis.names.iter().map(|(a, n)| (n.as_str(), *a)).collect();
+        let bytes = asm.assemble_with(text, addr, &|w| names.get(w).copied()).map_err(|e| e.to_string())?;
+        let f = self.function();
+        let first = f.insns.iter().position(|i| i.addr == addr).ok_or("no instruction there")?;
+        // Cover as many whole instructions as the new code needs.
+        let mut covered = 0;
+        let mut n = 0;
+        for i in &f.insns[first..] {
+            if covered >= bytes.len() {
+                break;
+            }
+            covered += i.bytes.len();
+            n += 1;
+        }
+        if covered < bytes.len() {
+            return Err(format!("{} bytes past the end of {}", bytes.len() - covered, f.name));
+        }
+        let insns = f.insns[first..first + n].to_vec();
+        self.bin.patch_insns(&insns, &bytes).map_err(|e| e.to_string())?;
+        self.after_patch(addr, cx)
+    }
+
+    /// Writes the patched binary to a scratch file, re-analyses it and re-runs Kuna on it.
+    fn after_patch(&mut self, addr: u64, cx: &mut Context<Self>) -> Result<(), String> {
+        let scratch = std::env::temp_dir().join(format!("sonda-{}-{}.patched", std::process::id(), self.bin.name));
+        self.bin.save(&scratch).map_err(|e| e.to_string())?;
+        self.work_path = scratch;
+        let func = self.function().addr;
+        self.analysis = Analysis::rerun(&self.bin, &self.analysis);
+        self.roles = roles(&self.analysis);
+        self.current = self.analysis.functions.iter().position(|f| f.addr == func).unwrap_or(0);
+        self.rows = self.build_rows();
+        self.layout = graph_layout(self.function());
+        self.emu = Emu::Idle;
+        self.select_addr(addr);
+        self.decompile(cx);
+        Ok(())
+    }
+
+    /// Ctrl-S: writes the patched binary next to the original as `<name>.patched`.
+    fn save_patched(&mut self) {
+        if self.bin.patches().is_empty() {
+            return;
+        }
+        let mut out = self.path.clone().into_os_string();
+        out.push(".patched");
+        let note = match self.bin.save(&out) {
+            Ok(()) => format!("Saved {}", std::path::Path::new(&out).display()),
+            Err(e) => format!("Save failed: {e}"),
+        };
+        self.prompt = None;
+        self.saved = Some(note);
     }
 
     /// The emulation result for the current function, if any.
@@ -239,6 +417,9 @@ impl Workbench {
 
     fn open_function(&mut self, ix: usize) {
         self.current = ix;
+        self.rows = self.build_rows();
+        self.layout = graph_layout(self.function());
+        self.listing_scroll.scroll_to_item(0, ScrollStrategy::Top);
         match self.analysis.functions[ix].insns.first().map(|i| i.addr) {
             Some(a) => self.select_addr(a),
             None => self.sel = Selection::default(),
@@ -249,8 +430,13 @@ impl Workbench {
         let insns = &self.function().insns;
         let at = self.sel.cursor.and_then(|c| insns.iter().position(|i| i.addr == c)).unwrap_or(0);
         let next = (at as isize + delta).clamp(0, insns.len() as isize - 1) as usize;
-        if let Some(i) = insns.get(next) {
-            self.select_addr(i.addr);
+        if insns.is_empty() {
+            return;
+        }
+        let addr = insns[next].addr;
+        self.select_addr(addr);
+        if let Some(row) = self.rows.iter().position(|r| matches!(r, Row::Insn(i) if *i == next)) {
+            self.listing_scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
     }
 
@@ -259,7 +445,7 @@ impl Workbench {
         self.roles.get(word).copied()
     }
 
-    fn rows(&self) -> Vec<Row> {
+    fn build_rows(&self) -> Vec<Row> {
         let f = self.function();
         let mut rows = vec![Row::Label(f.addr)];
         for (ix, insn) in f.insns.iter().enumerate() {
@@ -289,7 +475,19 @@ fn styled(text: String, spans: Spans, t: &Theme) -> StyledText {
 }
 
 /// A panel header with tabs; the first is active.
+/// Monospace advance of `metric::CODE` text (JetBrains Mono is 0.6 em wide).
+const CODE_CHAR_W: f32 = mt::CODE * 0.6;
+
+fn graph_layout(f: &Function) -> sonda_core::cfg::Layout {
+    sonda_core::cfg::layout(f, &sonda_core::cfg::Metrics::new(mt::ROW_CODE, CODE_CHAR_W))
+}
+
 fn panel_header(t: &Theme, tabs: &[&'static str], right: Option<AnyElement>) -> gpui::Div {
+    panel_header_at(t, tabs, 0, right)
+}
+
+/// A panel header whose tab `active` is current.
+fn panel_header_at(t: &Theme, tabs: &[&'static str], active_ix: usize, right: Option<AnyElement>) -> gpui::Div {
     div()
         .h(px(mt::H_PANELHD))
         .flex_none()
@@ -302,7 +500,7 @@ fn panel_header(t: &Theme, tabs: &[&'static str], right: Option<AnyElement>) -> 
         .border_color(t.border)
         .text_size(px(mt::TEXT_SM))
         .children(tabs.iter().enumerate().map(|(i, &tab)| {
-            let active = i == 0;
+            let active = i == active_ix;
             div()
                 .h_full()
                 .flex()
@@ -462,11 +660,12 @@ impl Workbench {
             )
     }
 
-    fn listing(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// One listing row, built only when it scrolls into view.
+    fn listing_row(&self, row_ix: usize, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let f = self.function();
         let symbol = |w: &str| self.symbol_role(w);
         let section = self.bin.section_at(f.addr).map_or("", |s| s.name.as_str());
-        let rows = self.rows().into_iter().map(|row| match row {
+        match self.rows[row_ix] {
             Row::Label(a) => {
                 let prefix = format!("{section}:{a:016x}  ");
                 let name = self.analysis.names.get(&a).map_or("", String::as_str);
@@ -485,10 +684,20 @@ impl Workbench {
                 let m_role = if syntax::is_flow(&insn.mnemonic) { Role::Flow } else { Role::Text };
                 spans.push((m_start..m_start + insn.mnemonic.len(), m_role));
                 syntax::operands(ops, m_start + mnem.len(), &symbol, &mut spans);
-                let text = format!("{prefix}{mnem}{ops}");
+                let mut text = format!("{prefix}{mnem}{ops}");
+                if let Some(vals) = self.emulated().and_then(|e| e.values.get(&addr)).filter(|v| !v.is_empty()) {
+                    let pad = 34usize.saturating_sub(mnem.len() + ops.len());
+                    let note: Vec<String> = vals.iter().map(|(r, v)| format!("{r}=0x{v:x}")).collect();
+                    let start = text.len() + pad;
+                    text.push_str(&" ".repeat(pad));
+                    text.push_str("; ");
+                    text.push_str(&note.join(" "));
+                    spans.push((start..text.len(), Role::Comment));
+                }
                 let selected = self.sel.cursor == Some(addr);
                 let linked = self.sel.addrs.contains(&addr);
                 let ran = self.emulated().is_some_and(|e| e.executed.contains(&addr));
+                let patched = self.bin.patches().iter().any(|p| p.contains(addr));
                 code_row(t, selected, linked)
                     .id(("insn", ix))
                     .cursor_pointer()
@@ -498,7 +707,8 @@ impl Workbench {
                             .flex_none()
                             .flex()
                             .justify_center()
-                            .children(ran.then(|| div().size(px(5.0)).rounded_full().bg(t.success))),
+                            .children(ran.then(|| div().size(px(5.0)).rounded_full().bg(t.success)))
+                            .children(patched.then(|| div().w(px(2.0)).h(px(mt::ROW_CODE - 4.0)).bg(t.warn))),
                     )
                     .child(styled(text, spans, t))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -507,7 +717,23 @@ impl Workbench {
                     }))
                     .into_any_element()
             }
-        });
+        }
+    }
+
+    fn listing(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = self.function();
+        let section = self.bin.section_at(f.addr).map_or("", |s| s.name.as_str());
+        let rows = uniform_list(
+            "listing",
+            self.rows.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                let t = *cx.theme();
+                range.map(|ix| this.listing_row(ix, &t, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.listing_scroll)
+        .flex_1()
+        .py(px(mt::SPACE_2));
         div()
             .flex_1()
             .min_w_0()
@@ -516,9 +742,10 @@ impl Workbench {
             .bg(t.panel)
             .border_r_1()
             .border_color(t.border)
-            .child(panel_header(
+            .child(panel_header_at(
                 t,
                 &["Listing", "Graph", "Hex"],
+                usize::from(self.graph),
                 Some(
                     div()
                         .text_size(px(mt::TEXT_XS))
@@ -529,17 +756,117 @@ impl Workbench {
             ))
             .child(
                 div()
-                    .id("listing")
                     .flex_1()
-                    .overflow_y_scroll()
-                    .py(px(mt::SPACE_2))
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
                     .mono()
                     .text_size(px(mt::CODE))
                     .line_height(px(mt::ROW_CODE))
                     .text_color(t.syn_text)
-                    .children(rows),
+                    .child(if self.graph { self.graph_view(t, cx).into_any_element() } else { rows.into_any_element() }),
             )
             .child(self.emu_strip(t))
+    }
+
+    /// Basic blocks laid out by `sonda_core::cfg::layout`, edges in IDA's colours: green taken,
+    /// red fall-through, blue unconditional or switch, amber back edges.
+    fn graph_view(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = self.function();
+        let l = &self.layout;
+        let margin = mt::SPACE_4;
+        let edges: Vec<(Vec<(f32, f32)>, Rgba)> = l
+            .edges
+            .iter()
+            .map(|e| {
+                let back = l.nodes[e.to].y <= l.nodes[e.from].y;
+                let color = match e.kind {
+                    _ if back => t.edge_back,
+                    EdgeKind::Taken => t.edge_taken,
+                    EdgeKind::FallThrough => t.edge_fallthrough,
+                    EdgeKind::Jump | EdgeKind::Switch => t.edge_always,
+                };
+                (e.points.clone(), color)
+            })
+            .collect();
+        let edges = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                for (points, color) in edges {
+                    let mut path = gpui::PathBuilder::stroke(px(1.0));
+                    let at = |(x, y): (f32, f32)| gpui::point(bounds.origin.x + px(x + margin), bounds.origin.y + px(y + margin));
+                    let Some(first) = points.first() else { continue };
+                    path.move_to(at(*first));
+                    for p in &points[1..] {
+                        path.line_to(at(*p));
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                    // Arrowhead into the target's top edge.
+                    if let [.., (x, y)] = points[..] {
+                        let mut head = gpui::PathBuilder::fill();
+                        head.move_to(at((x, y)));
+                        head.line_to(at((x - 4.0, y - 6.0)));
+                        head.line_to(at((x + 4.0, y - 6.0)));
+                        head.close();
+                        if let Ok(head) = head.build() {
+                            window.paint_path(head, color);
+                        }
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let nodes = l.nodes.iter().map(|n| {
+            let block = &f.blocks[n.block];
+            div()
+                .absolute()
+                .left(px(n.x + margin))
+                .top(px(n.y + margin))
+                .w(px(n.w))
+                .h(px(n.h))
+                .bg(t.surface)
+                .border_1()
+                .border_color(if block.contains(self.sel.cursor.unwrap_or(u64::MAX)) { t.accent } else { t.border })
+                .rounded(px(mt::RADIUS_SM))
+                .opacity(if block.reachable { 1.0 } else { 0.5 })
+                .flex()
+                .flex_col()
+                .justify_center()
+                .children(f.insns[block.insns.clone()].iter().map(|insn| {
+                    let addr = insn.addr;
+                    let mnem = format!("{:<7} ", insn.mnemonic);
+                    let ops = &insn.operands;
+                    let mut spans: Spans = Vec::new();
+                    let m_role = if syntax::is_flow(&insn.mnemonic) { Role::Flow } else { Role::Text };
+                    spans.push((0..insn.mnemonic.len(), m_role));
+                    syntax::operands(ops, mnem.len(), &|w: &str| self.symbol_role(w), &mut spans);
+                    let selected = self.sel.cursor == Some(addr);
+                    let linked = self.sel.addrs.contains(&addr);
+                    div()
+                        .id(("g", addr as usize))
+                        .h(px(mt::ROW_CODE))
+                        .px(px(CODE_CHAR_W))
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .when_selected(selected || linked, t)
+                        .child(styled(format!("{mnem}{ops}"), spans, t))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_addr(addr);
+                            cx.notify();
+                        }))
+                }))
+        });
+        div().id("graph").flex_1().overflow_scroll().child(
+            div()
+                .relative()
+                .w(px(l.width + 2.0 * margin))
+                .h(px(l.height + 2.0 * margin))
+                .child(edges)
+                .children(nodes),
+        )
     }
 
     /// The result of `E` on the current function: how it stopped, what it wrote and printed.
@@ -557,17 +884,43 @@ impl Workbench {
             .text_size(px(mt::TEXT_XS))
             .text_color(t.muted);
         let here = self.function().addr;
+        if let Some(p) = &self.prompt {
+            let label = match p.kind {
+                PromptKind::Args => "Arguments (\"text\", 0x10, buf:64, hex:dead; empty = buffers)".to_owned(),
+                PromptKind::Asm { addr } => format!("Assemble at {addr:x} (Enter patches, Esc cancels)"),
+            };
+            return strip
+                .child(label)
+                .child(
+                    div()
+                        .mono()
+                        .px(px(mt::SPACE_2))
+                        .py(px(2.0))
+                        .rounded(px(mt::RADIUS_SM))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.accent)
+                        .text_color(t.fg)
+                        .child(format!("{}▏", p.text)),
+                )
+                .children(p.error.as_ref().map(|e| div().text_color(t.danger).child(e.clone())));
+        }
         match &self.emu {
             Emu::Running(f) if *f == here => strip.child("Emulating…"),
             Emu::Failed(f, e) if *f == here => strip.child(div().text_color(t.danger).child(format!("Emulation failed: {e}"))),
             Emu::Done(e) if e.func == here => strip
                 .child(format!(
-                    "Emulated: {} after {} instructions · rax 0x{:x} · {} addresses executed",
+                    "Emulated({}): {} after {} instructions · rax 0x{:x} · {} addresses executed",
+                    if e.args.is_empty() { "buffers" } else { &e.args },
                     e.stop,
                     e.insns,
                     e.ret,
                     e.executed.len()
                 ))
+                .children(e.indirect.iter().map(|(from, to)| {
+                    let name = self.analysis.names.get(to).cloned().unwrap_or_else(|| format!("{to:x}"));
+                    div().mono().text_color(t.fg_2).child(format!("{from:x}  indirect → {name}"))
+                }))
                 .children(e.strings.iter().map(|(a, s)| {
                     div()
                         .mono()
@@ -577,7 +930,7 @@ impl Workbench {
                 .children((!e.output.is_empty()).then(|| {
                     div().mono().text_color(t.fg_2).child(format!("output  \"{}\"", e.output.escape_debug()))
                 })),
-            _ => strip.child("E  emulate this function (pointer arguments get empty 256-byte buffers)"),
+            _ => strip.child("E emulate · Shift E emulate with arguments · A assemble over the selected instruction · Ctrl S save patched"),
         }
     }
 
@@ -696,6 +1049,11 @@ impl Workbench {
             .child(div().mono().text_color(t.fg_2).child(addr))
             .child(div().mono().child(place))
             .child(div().child(linked))
+            .children((!self.bin.patches().is_empty()).then(|| {
+                let n = self.bin.patches().len();
+                div().text_color(t.warn).child(format!("{n} patch{}", if n == 1 { "" } else { "es" }))
+            }))
+            .children(self.saved.clone().map(|s| div().child(s)))
             .child(div().flex_1())
             .child(
                 div()
@@ -733,7 +1091,8 @@ impl Render for Workbench {
         let t = *cx.theme();
         div()
             .track_focus(&self.focus)
-            .key_context("Workbench")
+            .key_context(if self.prompt.is_some() { "Prompt" } else { "Workbench" })
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| this.prompt_key(ev, cx)))
             .on_action(cx.listener(|_, _: &ToggleTheme, _, cx| {
                 let next = cx.theme().toggled();
                 cx.set_global(next);
@@ -749,6 +1108,24 @@ impl Render for Workbench {
             }))
             .on_action(cx.listener(|this, _: &Emulate, _, cx| {
                 this.emulate_current(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &EmulateWith, _, cx| {
+                this.open_prompt(PromptKind::Args);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Assemble, _, cx| {
+                if let Some(addr) = this.sel.cursor {
+                    this.open_prompt(PromptKind::Asm { addr });
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleGraph, _, cx| {
+                this.graph = !this.graph;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Save, _, cx| {
+                this.save_patched();
                 cx.notify();
             }))
             .size_full()

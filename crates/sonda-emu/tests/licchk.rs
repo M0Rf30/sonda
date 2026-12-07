@@ -119,3 +119,66 @@ fn faults_are_reported() {
     let run = emu.call(0x1240, &[Arg::Int(0xdead_0000)]).unwrap();
     assert!(matches!(run.stop, Stop::Fault(_)), "{:?}", run.stop);
 }
+
+#[test]
+fn records_register_effects() {
+    let mut emu = emulator();
+    emu.set_record(true);
+    let run = emu.call(0x1400, &[Arg::buffer(64)]).unwrap();
+    assert_eq!(run.steps.len(), 61);
+    assert_eq!(run.steps[1].addr, 0x1408);
+    assert_eq!(run.last_values_at(0x1408), vec![("rax", 0x10)]);
+    let last = run.last_values_at(0x1420);
+    assert!(last.contains(&("rdx", u64::from(K_BLOB[24]))), "{last:?}");
+    let store = run.steps.iter().rev().find(|s| s.addr == 0x1427).unwrap();
+    assert_eq!(store.mem, vec![(run.args[0] + 24, vec![K_BLOB[24] ^ 0x5f])]);
+    assert!(run.last_values_at(0xdead).is_empty());
+
+    emu.set_step_cap(5);
+    assert_eq!(emu.call(0x1400, &[Arg::buffer(64)]).unwrap().steps.len(), 5);
+    emu.set_record(false);
+    assert!(emu.call(0x1400, &[Arg::buffer(64)]).unwrap().steps.is_empty());
+}
+
+#[test]
+fn arg_parse_forms() {
+    assert_eq!(Arg::parse(" 0x10 ").unwrap(), Arg::Int(16));
+    assert_eq!(Arg::parse("42").unwrap(), Arg::Int(42));
+    assert_eq!(Arg::parse("-1").unwrap(), Arg::Int(u64::MAX));
+    assert_eq!(Arg::parse(r#""a\n\x41\101\"b""#).unwrap(), Arg::Bytes(b"a\nAA\"b\0".to_vec()));
+    assert_eq!(Arg::parse("buf:3").unwrap(), Arg::Bytes(vec![0; 3]));
+    assert_eq!(Arg::parse("hex:de ad_BE").unwrap(), Arg::Bytes(vec![0xde, 0xad, 0xbe]));
+    for bad in ["", "abc", "\"open", "hex:abc", "hex:zz", "buf:x", r#""\q""#] {
+        assert!(Arg::parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn call_text_splits_quoted_commas() {
+    let mut emu = emulator();
+    let key = valid_key("alice");
+    let ok = emu.call_text(0x1380, &format!("\"alice\", \"{key}\"")).unwrap();
+    assert_eq!((ok.stop, ok.ret as u32), (Stop::Returned, 0));
+    let run = emu.call_text(0x1240, r#""a,b\",c""#).unwrap();
+    assert_eq!(run.ret as u32, checksum("a,b\",c"));
+    assert!(emu.call_text(0x1240, "").is_ok());
+}
+
+#[test]
+fn usage_goes_to_stderr_only() {
+    let mut emu = emulator();
+    let name = emu.alloc_bytes(b"licchk\0").unwrap();
+    let argv = emu.alloc_bytes(&name.to_le_bytes()).unwrap();
+    let run = emu.call(0x10a0, &[Arg::Int(1), Arg::Int(argv)]).unwrap();
+    assert_eq!(run.stop, Stop::Returned);
+    assert_eq!(run.stdout, "");
+    assert_eq!(run.stderr, "usage: licchk <user> <XXXX-XXXX-XXXX-XXXX>\n");
+}
+
+#[test]
+fn indirect_branches_none_in_sample() {
+    // licchk has no indirect call/jmp into its own code (PLT slots resolve to libc stubs, which are omitted).
+    let mut emu = emulator();
+    let run = emu.call_text(0x1380, "\"alice\", \"nope\"").unwrap();
+    assert!(run.indirect.is_empty());
+}

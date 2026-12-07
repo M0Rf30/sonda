@@ -2639,6 +2639,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
+name = "hexpatch-keystone"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704500385f5b9007b684e75bc23ccaa03d89856b711472aa7d76f339258b84d8"
+dependencies = [
+ "hexpatch-keystone-sys",
+ "libc",
+]
+
+[[package]]
+name = "hexpatch-keystone-sys"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "883b4833af9379e8921a9b5495c475229db20c25c94334b70a6385c53d313a43"
+dependencies = [
+ "bitflags 2.13.2",
+ "cmake",
+ "libc",
+]
+
+[[package]]
 name = "hkdf"
 version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5374,6 +5395,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sonda-asm"
+version = "0.1.0"
+dependencies = [
+ "hexpatch-keystone",
+ "sonda-core",
+ "sonda-emu",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sonda-core"
 version = "0.1.0"
 dependencies = [
@@ -5396,6 +5427,8 @@ dependencies = [
 name = "sonda-emu"
 version = "0.1.0"
 dependencies = [
+ "iced-x86",
+ "object 0.41.0",
  "sonda-core",
  "thiserror 2.0.21",
  "unicorn-engine",
@@ -5410,6 +5443,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "sonda-asm",
  "sonda-core",
  "sonda-decomp",
  "sonda-emu",

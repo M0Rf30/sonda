@@ -11,6 +11,7 @@ use std::sync::Arc;
 use iced_x86::Register;
 
 use crate::binary::{Binary, Section};
+use crate::cfg::{self, Block};
 use crate::disasm::{self, Flow, Insn, Printer};
 
 /// Imports after which execution never continues.
@@ -46,6 +47,8 @@ pub struct Function {
     pub kind: FunctionKind,
     /// The function's bytes decoded linearly, padding included (as objdump shows them).
     pub insns: Vec<Insn>,
+    /// Basic blocks in address order; see [`cfg`](crate::cfg).
+    pub blocks: Vec<Block>,
 }
 
 impl Function {
@@ -90,9 +93,26 @@ pub struct Analysis {
 
 impl Analysis {
     pub fn run(bin: &Binary) -> Self {
+        Self::run_seeded(bin, &[])
+    }
+
+    /// Re-analyses `bin` (after a patch), keeping every code function `previous` knew: code
+    /// that a patch made unreachable is still code.
+    pub fn rerun(bin: &Binary, previous: &Analysis) -> Self {
+        let seeds: Vec<(u64, String)> = previous
+            .functions
+            .iter()
+            .filter(|f| f.kind == FunctionKind::Code)
+            .map(|f| (f.addr, f.name.clone()))
+            .collect();
+        Self::run_seeded(bin, &seeds)
+    }
+
+    fn run_seeded(bin: &Binary, seeds: &[(u64, String)]) -> Self {
         let mut starts: BTreeMap<u64, (String, FunctionKind)> = BTreeMap::new();
         plt_entries(bin, &mut starts);
-        let roots = roots(bin);
+        let mut roots = roots(bin);
+        roots.extend(seeds.iter().cloned());
         for (addr, name) in &roots {
             starts.entry(*addr).or_insert((name.clone(), FunctionKind::Code));
         }
@@ -124,6 +144,8 @@ impl Analysis {
             })
             .collect();
 
+        let built: Vec<cfg::Built> = raw.iter().map(|(_, _, insns)| cfg::build(bin, insns, &noreturn)).collect();
+
         let mut names: BTreeMap<u64, String> = BTreeMap::new();
         for (&a, (n, _)) in &starts {
             names.insert(a, n.clone());
@@ -136,7 +158,13 @@ impl Analysis {
             names.entry(s.addr).or_insert_with(|| string_name(&s.text));
         }
         let mut xrefs = Vec::new();
-        for (addr, end, insns) in &raw {
+        for ((addr, end, insns), built) in raw.iter().zip(&built) {
+            for &(from, ref targets) in &built.switches {
+                for &t in targets {
+                    xrefs.push(Xref { from, to: t, kind: XrefKind::Jump });
+                    names.entry(t).or_insert_with(|| format!("loc_{t:x}"));
+                }
+            }
             for i in insns {
                 let flow = disasm::flow_of(i);
                 if let Some(t) = flow.target() {
@@ -157,11 +185,12 @@ impl Analysis {
         let mut printer = Printer::new(names.clone());
         let functions = raw
             .into_iter()
-            .map(|(addr, end, insns)| {
+            .zip(built)
+            .map(|((addr, end, insns), built)| {
                 let bytes = bin.bytes_at(addr).unwrap_or(&[]);
                 let (name, kind) = starts[&addr].clone();
                 let insns = insns.iter().map(|i| printer.insn(i, &bytes[(i.ip() - addr) as usize..])).collect();
-                Function { addr, size: end - addr, name, kind, insns }
+                Function { addr, size: end - addr, name, kind, insns, blocks: built.blocks }
             })
             .collect();
         Self { functions, names, xrefs, strings }

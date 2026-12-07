@@ -6,11 +6,15 @@
 
 mod analysis;
 mod binary;
+pub mod cfg;
 mod disasm;
+mod patch;
 
+pub use cfg::{Block, Edge, EdgeKind};
 pub use analysis::{Analysis, Function, FunctionKind, StringLit, Xref, XrefKind};
 pub use binary::{Binary, FileKind, Section};
 pub use disasm::{Flow, Insn};
+pub use patch::{Patch, fit_patch};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -20,6 +24,10 @@ pub enum Error {
     Parse(#[from] object::Error),
     #[error("unsupported: {0}")]
     Unsupported(String),
+    #[error("cannot patch: {0}")]
+    Patch(String),
+    #[error("cannot patch: new code is {overflow} byte(s) longer than the instructions it replaces")]
+    PatchOverflow { overflow: usize },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

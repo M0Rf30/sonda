@@ -60,6 +60,8 @@ pub struct Binary {
     pub got_slots: BTreeMap<u64, String>,
     /// `R_X86_64_RELATIVE`: slot address to the value it receives (base 0).
     pub relative: BTreeMap<u64, u64>,
+    /// Byte patches applied to `data`, by address, non-overlapping (see `patch.rs`).
+    pub(crate) patches: Vec<crate::Patch>,
 }
 
 impl Binary {
@@ -141,6 +143,7 @@ impl Binary {
             jump_slots,
             got_slots,
             relative,
+            patches: Vec::new(),
             data,
         })
     }

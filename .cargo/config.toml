@@ -1,0 +1,3 @@
+# Keystone's bundled CMake files predate CMake 4's removal of compatibility with < 3.5.
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"

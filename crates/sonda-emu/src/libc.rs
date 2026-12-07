@@ -233,7 +233,9 @@ fn run(uc: &mut Uc, imp: Imp) -> Result<u64, Stop> {
         }
         Imp::Fputs => {
             let s = cstr(uc, arg(uc, 0)?)?;
-            uc.get_data_mut().stderr.extend_from_slice(&s);
+            let to_stdout = arg(uc, 1)? == crate::STDOUT_FILE;
+            let st = uc.get_data_mut();
+            if to_stdout { st.stdout.extend_from_slice(&s) } else { st.stderr.extend_from_slice(&s) }
             Ok(1)
         }
         Imp::Format { fmt, out } => {
@@ -242,7 +244,11 @@ fn run(uc: &mut Uc, imp: Imp) -> Result<u64, Stop> {
             let len = text.len() as u64;
             match out {
                 Out::Stdout => uc.get_data_mut().stdout.extend_from_slice(&text),
-                Out::Stream => uc.get_data_mut().stderr.extend_from_slice(&text),
+                Out::Stream => {
+                    let to_stdout = arg(uc, 0)? == crate::STDOUT_FILE;
+                    let st = uc.get_data_mut();
+                    if to_stdout { st.stdout.extend_from_slice(&text) } else { st.stderr.extend_from_slice(&text) }
+                }
                 Out::Buffer => {
                     let mut t = text;
                     t.push(0);

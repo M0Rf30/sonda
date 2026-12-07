@@ -1,0 +1,15 @@
+[package]
+name = "sonda-asm"
+description = "sonda's assembler: Keystone-backed x86-64 assembly with sonda's own symbol names"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+hexpatch-keystone = { version = "0.9.4", features = ["build_keystone_cmake"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+sonda-core = { path = "../sonda-core" }
+sonda-emu = { path = "../sonda-emu" }

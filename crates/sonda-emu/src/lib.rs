@@ -4,15 +4,20 @@
 //! applies its `RELATIVE` relocations, points every PLT/GOT slot at a stub and gives the guest a
 //! stack, a heap and an `fs` segment with a stack canary. Calls into imported functions land in the
 //! stubs, which model a small subset of libc (see [`Stop::UnknownImport`] for the rest).
+//! `stdout`/`stderr` (COPY or GLOB_DAT relocated) point at fake `FILE` objects, so stream output is split.
 //! [`Emulator::call`] then runs one function with SysV arguments and reports what it did.
 
 mod libc;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use sonda_core::Binary;
 use unicorn_engine::{Arch, HookType, Mode, Prot, RegisterX86, Unicorn, uc_error};
+use RegisterX86::*;
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl};
+use object::{Object, ObjectSymbol, RelocationFlags, RelocationTarget};
 
 use crate::libc::Imp;
 
@@ -22,6 +27,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     #[error("emulator: {0}")]
     Unicorn(#[from] uc_error),
+    #[error("bad argument: {0}")]
+    Arg(String),
     #[error("cannot lay out the binary: {0}")]
     Layout(String),
 }
@@ -39,12 +46,27 @@ pub const HEAP_SIZE: u64 = 16 << 20;
 /// The stack canary at `fs:0x28`.
 pub const CANARY: u64 = 0x2f1a_c3d5_9b6e_7800;
 
+/// The fake `FILE *` the guest sees as `stdout`; any other stream is treated as stderr.
+pub const STDOUT_FILE: u64 = TLS_BASE + 0x100;
+/// The fake `FILE *` the guest sees as `stderr`.
+pub const STDERR_FILE: u64 = TLS_BASE + 0x200;
+/// Cells holding the `FILE *` for GLOB_DAT-style `stdout`/`stderr` imports.
+const STDOUT_CELL: u64 = TLS_BASE + 0x110;
+const STDERR_CELL: u64 = TLS_BASE + 0x210;
+
 const PAGE: u64 = 0x1000;
 const STUB_STRIDE: u64 = 16;
 const TLS_SIZE: u64 = 2 * PAGE;
 const DEFAULT_BUDGET: u64 = 1_000_000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TRACE_CAP: usize = 100_000;
+const DEFAULT_STEP_CAP: usize = 100_000;
+/// Longest memory write kept per [`Step::mem`] entry.
+const MAX_STEP_MEM: u64 = 4096;
+const GPRS: [(&str, RegisterX86); 16] = [
+    ("rax", RAX), ("rbx", RBX), ("rcx", RCX), ("rdx", RDX), ("rsi", RSI), ("rdi", RDI), ("rbp", RBP), ("rsp", RSP),
+    ("r8", R8), ("r9", R9), ("r10", R10), ("r11", R11), ("r12", R12), ("r13", R13), ("r14", R14), ("r15", R15),
+];
 
 /// A SysV integer/pointer argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +89,124 @@ impl Arg {
     pub fn buffer(len: usize) -> Self {
         Arg::Bytes(vec![0; len])
     }
+}
+
+impl Arg {
+    /// Parses one argument: `0x..`/decimal integer (negative wraps), `"quoted string"` (C escapes,
+    /// NUL-terminated), `buf:N` (zeroed buffer) or `hex:deadbeef` (raw bytes).
+    pub fn parse(text: &str) -> Result<Self> {
+        let t = text.trim();
+        let bad = |m: &str| Error::Arg(format!("{m}: {t}"));
+        if let Some(body) = t.strip_prefix('"') {
+            let body = body.strip_suffix('"').ok_or_else(|| bad("unterminated string"))?;
+            let mut out = unescape(body).map_err(|m| bad(&m))?;
+            out.push(0);
+            return Ok(Arg::Bytes(out));
+        }
+        if let Some(n) = t.strip_prefix("buf:") {
+            let n = parse_u64(n.trim()).ok_or_else(|| bad("bad buffer length"))?;
+            let n = usize::try_from(n).ok().filter(|&n| n <= 64 << 20).ok_or_else(|| bad("buffer too large"))?;
+            return Ok(Arg::buffer(n));
+        }
+        if let Some(h) = t.strip_prefix("hex:") {
+            let digits: Vec<u8> = h.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'_').collect();
+            if !digits.len().is_multiple_of(2) {
+                return Err(bad("odd number of hex digits"));
+            }
+            let nib = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+            let bytes = digits
+                .chunks(2)
+                .map(|p| Some(nib(p[0])? << 4 | nib(p[1])?))
+                .collect::<Option<Vec<u8>>>()
+                .ok_or_else(|| bad("bad hex digit"))?;
+            return Ok(Arg::Bytes(bytes));
+        }
+        if let Some(neg) = t.strip_prefix('-') {
+            return parse_u64(neg).map(|v| Arg::Int(v.wrapping_neg())).ok_or_else(|| bad("bad integer"));
+        }
+        parse_u64(t).map(Arg::Int).ok_or_else(|| bad("expected integer, \"string\", buf:N or hex:..."))
+    }
+}
+
+fn parse_u64(s: &str) -> Option<u64> {
+    match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u64::from_str_radix(h, 16).ok(),
+        None => s.parse().ok(),
+    }
+}
+
+/// Decodes C escapes (`\n \t \r \a \b \f \v \e \0 \\ \" \' \xHH`, octal `\NNN`); other bytes are literal UTF-8.
+fn unescape(s: &str) -> std::result::Result<Vec<u8>, String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'\\' {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let c = *b.get(i).ok_or("trailing backslash")?;
+        i += 1;
+        out.push(match c {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            b'e' => 27,
+            b'\\' | b'"' | b'\'' | b'?' => c,
+            b'x' => {
+                let digits: Vec<u32> = b[i..].iter().take(2).map_while(|&d| (d as char).to_digit(16)).collect();
+                if digits.is_empty() {
+                    return Err("\\x needs hex digits".into());
+                }
+                i += digits.len();
+                digits.iter().fold(0, |a, d| a * 16 + d) as u8
+            }
+            b'0'..=b'7' => {
+                let mut v = u32::from(c - b'0');
+                for _ in 0..2 {
+                    match b.get(i) {
+                        Some(&d @ b'0'..=b'7') => {
+                            v = v * 8 + u32::from(d - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                v as u8
+            }
+            _ => return Err(format!("unknown escape \\{}", c as char)),
+        });
+    }
+    Ok(out)
+}
+
+/// Splits a comma list at top level, keeping commas inside `"quoted"` strings.
+fn split_args(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut esc) = (0, false, false);
+    for (i, c) in text.char_indices() {
+        match c {
+            _ if esc => esc = false,
+            '\\' if quoted => esc = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    if parts.len() == 1 && parts[0].trim().is_empty() {
+        parts.clear();
+    }
+    parts
 }
 
 impl From<u64> for Arg {
@@ -101,6 +241,18 @@ pub struct MemWrite {
     pub len: usize,
 }
 
+/// What one executed instruction changed (see [`Emulator::set_record`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub addr: u64,
+    /// General-purpose registers whose value differs after the instruction (including effects of a
+    /// libc stub it called), with the new value.
+    pub writes: Vec<(&'static str, u64)>,
+    /// Memory written by the instruction (or the stub it called): address and the bytes now there
+    /// (at most 4096 per entry).
+    pub mem: Vec<(u64, Vec<u8>)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Run {
     /// `rax` when the run ended.
@@ -118,6 +270,19 @@ pub struct Run {
     pub stderr: String,
     /// The values the arguments were passed as: pointers for [`Arg::Bytes`].
     pub args: Vec<u64>,
+    /// Per-instruction effects; empty unless [`Emulator::set_record`] is on, capped by [`Emulator::set_step_cap`].
+    pub steps: Vec<Step>,
+    /// Every distinct `(from, to)` of an executed indirect `call`/`jmp` whose target is in the
+    /// binary (calls into libc stubs are omitted), in first-seen order.
+    pub indirect: Vec<(u64, u64)>,
+}
+
+impl Run {
+    /// The register values written by the last execution of the instruction at `addr`
+    /// (empty if it never ran, was not recorded, or changed nothing).
+    pub fn last_values_at(&self, addr: u64) -> Vec<(&'static str, u64)> {
+        self.steps.iter().rev().find(|s| s.addr == addr).map(|s| s.writes.clone()).unwrap_or_default()
+    }
 }
 
 /// Mutable state shared with the Unicorn hooks.
@@ -134,12 +299,24 @@ pub(crate) struct State {
     pub(crate) stderr: Vec<u8>,
     heap_next: u64,
     pub(crate) allocs: BTreeMap<u64, u64>,
+    record: bool,
+    step_cap: usize,
+    steps: Vec<Step>,
+    cur: Option<(u64, [u64; 16])>,
+    pending_mem: Vec<(u64, u64)>,
+    indirect_cache: HashMap<u64, bool>,
+    pending_indirect: Option<u64>,
+    indirect: Vec<(u64, u64)>,
+    indirect_seen: HashSet<(u64, u64)>,
 }
 
 impl State {
     pub(crate) fn note_write(&mut self, addr: u64, len: u64) {
         if len == 0 {
             return;
+        }
+        if self.cur.is_some() {
+            self.pending_mem.push((addr, len));
         }
         let mut start = addr;
         let mut end = addr.saturating_add(len);
@@ -174,11 +351,40 @@ impl State {
 
 pub(crate) type Uc<'a> = Unicorn<'a, State>;
 
+fn snapshot(uc: &Uc) -> [u64; 16] {
+    GPRS.map(|(_, r)| uc.reg_read(r).unwrap_or(0))
+}
+
+/// Closes the step opened by the previous instruction hook, if any.
+fn finish_step(uc: &mut Uc) {
+    let Some((addr, before)) = uc.get_data_mut().cur.take() else { return };
+    let after = snapshot(uc);
+    let writes = GPRS.iter().zip(before.iter().zip(&after)).filter(|(_, (b, a))| b != a).map(|(&(n, _), (_, &a))| (n, a)).collect();
+    let ranges = std::mem::take(&mut uc.get_data_mut().pending_mem);
+    let mem = ranges.into_iter().filter_map(|(a, l)| Some((a, uc.mem_read_as_vec(a, l.min(MAX_STEP_MEM) as usize).ok()?))).collect();
+    uc.get_data_mut().steps.push(Step { addr, writes, mem });
+}
+
+/// Whether the instruction at `addr` is an indirect `call`/`jmp` (cached).
+fn is_indirect(uc: &mut Uc, addr: u64) -> bool {
+    if let Some(&v) = uc.get_data().indirect_cache.get(&addr) {
+        return v;
+    }
+    let bytes = uc.mem_read_as_vec(addr, 15).or_else(|_| uc.mem_read_as_vec(addr, (PAGE - (addr & (PAGE - 1))).min(15) as usize));
+    let v = bytes.is_ok_and(|b| {
+        matches!(Decoder::with_ip(64, &b, addr, DecoderOptions::NONE).decode().flow_control(), FlowControl::IndirectCall | FlowControl::IndirectBranch)
+    });
+    uc.get_data_mut().indirect_cache.insert(addr, v);
+    v
+}
+
 pub struct Emulator {
     uc: Uc<'static>,
     budget: u64,
     timeout: Duration,
     trace_cap: usize,
+    step_cap: usize,
+    record: bool,
 }
 
 fn page_down(a: u64) -> u64 {
@@ -207,6 +413,15 @@ impl Emulator {
                 stderr: Vec::new(),
                 heap_next: HEAP_BASE,
                 allocs: BTreeMap::new(),
+                record: false,
+                step_cap: DEFAULT_STEP_CAP,
+                steps: Vec::new(),
+                cur: None,
+                pending_mem: Vec::new(),
+                indirect_cache: HashMap::new(),
+                pending_indirect: None,
+                indirect: Vec::new(),
+                indirect_seen: HashSet::new(),
             },
         )?;
 
@@ -245,7 +460,19 @@ impl Emulator {
         // Import stubs: one `ret` per distinct name; slot 0 is the return sentinel.
         let mut stub_of: BTreeMap<&str, u64> = BTreeMap::new();
         let mut stubs: Vec<(String, Option<Imp>)> = Vec::new();
+        let base_name = |n: &str| n.split('@').next().unwrap_or(n).to_owned();
         for (&slot, name) in bin.jump_slots.iter().chain(bin.got_slots.iter()) {
+            match base_name(name).as_str() {
+                "stdout" => {
+                    uc.mem_write(LOAD_BASE + slot, &STDOUT_CELL.to_le_bytes())?;
+                    continue;
+                }
+                "stderr" => {
+                    uc.mem_write(LOAD_BASE + slot, &STDERR_CELL.to_le_bytes())?;
+                    continue;
+                }
+                _ => {}
+            }
             let addr = *stub_of.entry(name.as_str()).or_insert_with(|| {
                 stubs.push((name.clone(), Imp::from_name(name)));
                 STUB_BASE + STUB_STRIDE * stubs.len() as u64
@@ -266,10 +493,32 @@ impl Emulator {
         let fs = TLS_BASE + PAGE;
         uc.mem_write(fs, &fs.to_le_bytes())?;
         uc.mem_write(fs + 0x28, &CANARY.to_le_bytes())?;
+        uc.mem_write(STDOUT_CELL, &STDOUT_FILE.to_le_bytes())?;
+        uc.mem_write(STDERR_CELL, &STDERR_FILE.to_le_bytes())?;
+        // COPY-relocated `stdout`/`stderr` objects (the binary's own bss copy of the libc `FILE *`).
+        if let Ok(file) = object::File::parse(&*bin.data)
+            && let Some(relocs) = file.dynamic_relocations()
+        {
+            for (addr, reloc) in relocs {
+                let (RelocationFlags::Elf { r_type: object::elf::R_X86_64_COPY }, RelocationTarget::Symbol(idx)) =
+                    (reloc.flags(), reloc.target())
+                else {
+                    continue;
+                };
+                let Some(name) = file.symbol_by_index(idx).ok().and_then(|s| s.name().ok().map(base_name)) else { continue };
+                let ptr = match name.as_str() {
+                    "stdout" => STDOUT_FILE,
+                    "stderr" => STDERR_FILE,
+                    _ => continue,
+                };
+                uc.mem_write(LOAD_BASE + addr, &ptr.to_le_bytes())?;
+            }
+        }
         uc.reg_write(RegisterX86::FS_BASE, fs)?;
 
         // Hooks: execution trace/budget over the image, import dispatch over the stubs, write tracking.
         uc.add_code_hook(lo, hi.max(lo + 1) - 1, |uc, addr, _| {
+            finish_step(uc);
             let s = uc.get_data_mut();
             if s.insns >= s.budget {
                 s.stop.get_or_insert(Stop::Budget);
@@ -280,14 +529,29 @@ impl Emulator {
             if s.trace.len() < s.trace_cap {
                 s.trace.push(addr);
             }
+            if let Some(from) = s.pending_indirect.take()
+                && s.indirect_seen.insert((from, addr))
+            {
+                s.indirect.push((from, addr));
+            }
+            if is_indirect(uc, addr) {
+                uc.get_data_mut().pending_indirect = Some(addr);
+            }
+            if uc.get_data().record && uc.get_data().steps.len() < uc.get_data().step_cap {
+                let snap = snapshot(uc);
+                uc.get_data_mut().cur = Some((addr, snap));
+            }
         })?;
-        uc.add_code_hook(STUB_BASE + STUB_STRIDE, STUB_BASE + stub_len - 1, |uc, addr, _| libc::dispatch(uc, addr))?;
+        uc.add_code_hook(STUB_BASE + STUB_STRIDE, STUB_BASE + stub_len - 1, |uc, addr, _| {
+            uc.get_data_mut().pending_indirect = None;
+            libc::dispatch(uc, addr)
+        })?;
         uc.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, addr, size, _| {
             uc.get_data_mut().note_write(addr, size as u64);
             true
         })?;
 
-        Ok(Self { uc, budget: DEFAULT_BUDGET, timeout: DEFAULT_TIMEOUT, trace_cap: DEFAULT_TRACE_CAP })
+        Ok(Self { uc, budget: DEFAULT_BUDGET, timeout: DEFAULT_TIMEOUT, trace_cap: DEFAULT_TRACE_CAP, step_cap: DEFAULT_STEP_CAP, record: false })
     }
 
     /// Instruction budget per [`call`](Self::call) (default 1,000,000).
@@ -303,6 +567,16 @@ impl Emulator {
     /// Maximum number of addresses kept in [`Run::trace`] (default 100,000).
     pub fn set_trace_cap(&mut self, cap: usize) {
         self.trace_cap = cap;
+    }
+
+    /// Records per-instruction register/memory effects into [`Run::steps`] (default off; slows runs).
+    pub fn set_record(&mut self, on: bool) {
+        self.record = on;
+    }
+
+    /// Maximum number of [`Run::steps`] kept (default 100,000); later instructions are not recorded.
+    pub fn set_step_cap(&mut self, cap: usize) {
+        self.step_cap = cap;
     }
 
     /// Copies `data` to a fresh heap buffer and returns its address.
@@ -331,6 +605,14 @@ impl Emulator {
             s.insns = 0;
             s.budget = self.budget;
             s.trace_cap = self.trace_cap;
+            s.record = self.record;
+            s.step_cap = self.step_cap;
+            s.steps.clear();
+            s.cur = None;
+            s.pending_mem.clear();
+            s.pending_indirect = None;
+            s.indirect.clear();
+            s.indirect_seen.clear();
             s.trace.clear();
             s.writes.clear();
             s.stop = None;
@@ -365,6 +647,7 @@ impl Emulator {
         let started = Instant::now();
         let outcome = self.uc.emu_start(func, STUB_BASE, self.timeout.as_micros() as u64, 0);
         let rip = self.uc.reg_read(RegisterX86::RIP).unwrap_or(0);
+        finish_step(&mut self.uc);
 
         let s = self.uc.get_data_mut();
         let stop = match (s.stop.take(), outcome) {
@@ -383,9 +666,18 @@ impl Emulator {
             stdout: String::from_utf8_lossy(&s.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&s.stderr).into_owned(),
             args: values,
+            steps: std::mem::take(&mut s.steps),
+            indirect: std::mem::take(&mut s.indirect),
         };
         let ret = self.uc.reg_read(RegisterX86::RAX)?;
         Ok(Run { ret, ..run })
+    }
+
+    /// [`call`](Self::call) with arguments written as text: a comma list of [`Arg::parse`] items,
+    /// e.g. `"\"alice\", \"ABCD-1234\", buf:64, 0x10"`.
+    pub fn call_text(&mut self, func: u64, args: &str) -> Result<Run> {
+        let args = split_args(args).into_iter().map(Arg::parse).collect::<Result<Vec<_>>>()?;
+        self.call(func, &args)
     }
 
     /// Reads `len` bytes of guest memory.

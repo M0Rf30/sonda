@@ -8,5 +8,7 @@ publish = false
 
 [dependencies]
 sonda-core = { path = "../sonda-core" }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
+object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std"] }
 thiserror = "2.0.21"
 unicorn-engine.workspace = true
