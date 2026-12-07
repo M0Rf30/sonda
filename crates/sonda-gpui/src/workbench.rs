@@ -16,7 +16,7 @@ use sonda_symbols::{SymbolSource, Symbols};
 use crate::syntax::{self, Role, Spans};
 use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
 
-actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, Quit]);
+actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, ZoomIn, ZoomOut, ZoomReset, OpenPalette, Quit]);
 
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
@@ -30,6 +30,12 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("space", ToggleGraph, Some("Workbench")),
         KeyBinding::new("ctrl-shift-w", ExportWarp, Some("Workbench")),
         KeyBinding::new("m", ToggleMatch, Some("Workbench")),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-p", OpenPalette, Some("Workbench")),
+        KeyBinding::new("ctrl-shift-p", OpenPalette, Some("Workbench")),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
 }
@@ -63,6 +69,8 @@ pub struct Workbench {
     symbols: SymState,
     /// The Match tab: the C source being matched against the current function.
     matching: Option<Matching>,
+    /// UI scale: every dimension is in rems of 16px × `scale` (Ctrl =/-/0).
+    scale: f32,
     /// Result of the last save, shown in the status bar.
     saved: Option<String>,
     emu: Emu,
@@ -237,6 +245,61 @@ enum PromptKind {
     Args,
     /// Assembly replacing the instruction at `addr`.
     Asm { addr: u64 },
+    /// The command palette: commands, functions, addresses.
+    Palette,
+}
+
+/// What a palette entry does.
+enum PaletteAct {
+    Run(Box<dyn gpui::Action>),
+    Goto(u64),
+}
+
+struct PaletteItem {
+    label: String,
+    hint: String,
+    act: PaletteAct,
+}
+
+/// Commands the palette lists, with their shortcuts.
+fn palette_commands() -> Vec<(&'static str, &'static str, Box<dyn gpui::Action>)> {
+    vec![
+        ("Toggle graph view", "Space", Box::new(ToggleGraph)),
+        ("Emulate function", "E", Box::new(Emulate)),
+        ("Emulate function with arguments", "Shift E", Box::new(EmulateWith)),
+        ("Assemble over selected instruction", "A", Box::new(Assemble)),
+        ("Save patched binary", "Ctrl S", Box::new(Save)),
+        ("Match: open matching decompilation", "M", Box::new(ToggleMatch)),
+        ("Export WARP signatures", "Ctrl Shift W", Box::new(ExportWarp)),
+        ("Toggle light/dark theme", "Ctrl Shift T", Box::new(ToggleTheme)),
+        ("Zoom in", "Ctrl =", Box::new(ZoomIn)),
+        ("Zoom out", "Ctrl -", Box::new(ZoomOut)),
+        ("Reset zoom", "Ctrl 0", Box::new(ZoomReset)),
+        ("Quit", "Ctrl Q", Box::new(Quit)),
+    ]
+}
+
+/// Subsequence match of `query` in `label`, case-insensitive; higher is better: consecutive
+/// runs and matches at word starts score, gaps cost. `None` when not a subsequence.
+fn fuzzy(query: &str, label: &str) -> Option<i32> {
+    let mut score = 0;
+    let mut prev: Option<usize> = None;
+    let chars: Vec<char> = label.chars().collect();
+    let mut i = 0;
+    for q in query.chars().filter(|c| !c.is_whitespace()) {
+        let q = q.to_ascii_lowercase();
+        let at = (i..chars.len()).find(|&j| chars[j].to_ascii_lowercase() == q)?;
+        let word_start = at == 0 || !chars[at - 1].is_ascii_alphanumeric();
+        score += match prev {
+            Some(p) if p + 1 == at => 8,
+            _ if word_start => 6,
+            Some(p) => -((at - p) as i32).min(5),
+            None => -(at as i32).min(5),
+        };
+        prev = Some(at);
+        i = at + 1;
+    }
+    Some(score)
 }
 
 /// The one-line input at the bottom of the listing.
@@ -244,6 +307,8 @@ struct Prompt {
     kind: PromptKind,
     text: String,
     error: Option<String>,
+    /// Highlighted palette entry.
+    pick: usize,
 }
 
 /// The last emulation of a function (`E`).
@@ -335,6 +400,7 @@ impl Workbench {
             name_sources: HashMap::new(),
             symbols: SymState::Looking,
             matching: None,
+            scale: initial_scale(),
             saved: None,
             rows: Vec::new(),
             listing_scroll: UniformListScrollHandle::new(),
@@ -509,23 +575,23 @@ impl Workbench {
     fn match_view(&self, m: &Matching, t: &Theme) -> AnyElement {
         let head = div()
             .flex_none()
-            .px(px(mt::SPACE_3))
-            .py(px(mt::SPACE_2))
+            .px(u(mt::SPACE_3))
+            .py(u(mt::SPACE_2))
             .border_b_1()
             .border_color(t.border)
-            .text_size(px(mt::TEXT_XS))
+            .text_size(u(mt::TEXT_XS))
             .text_color(t.muted)
             .child(format!("{}  (edit in any editor; recompiles on save)", m.source.display()));
         let body = match &m.state {
-            MatchState::Compiling => div().p(px(mt::SPACE_3)).child("Compiling and diffing…"),
-            MatchState::Failed(e) => div().p(px(mt::SPACE_3)).mono().text_size(px(mt::TEXT_XS)).text_color(t.danger).child(e.clone()),
+            MatchState::Compiling => div().p(u(mt::SPACE_3)).child("Compiling and diffing…"),
+            MatchState::Failed(e) => div().p(u(mt::SPACE_3)).mono().text_size(u(mt::TEXT_XS)).text_color(t.danger).child(e.clone()),
             MatchState::Done(r) => {
                 let pct = r.report.percent;
                 let summary = div()
-                    .px(px(mt::SPACE_3))
-                    .py(px(mt::SPACE_2))
+                    .px(u(mt::SPACE_3))
+                    .py(u(mt::SPACE_2))
                     .flex()
-                    .gap(px(mt::SPACE_4))
+                    .gap(u(mt::SPACE_4))
                     .child(div().text_color(if pct >= 100.0 { t.success } else { t.fg }).font_weight(weight::STRONG).child(format!("{pct:.1}% match")))
                     .children(r.equiv.as_ref().map(|e| match e {
                         Ok(rows) => {
@@ -552,7 +618,7 @@ impl Workbench {
                         RowKind::Delete => t.danger,
                     };
                     let cell = |s: &Option<String>| div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(s.clone().unwrap_or_default());
-                    div().h(px(mt::ROW_CODE)).flex().gap(px(mt::SPACE_3)).px(px(mt::SPACE_3)).text_color(color).child(cell(&row.left)).child(cell(&row.right))
+                    div().h(u(mt::ROW_CODE)).flex().gap(u(mt::SPACE_3)).px(u(mt::SPACE_3)).text_color(color).child(cell(&row.left)).child(cell(&row.right))
                 });
                 div()
                     .flex()
@@ -561,14 +627,14 @@ impl Workbench {
                     .child(
                         div()
                             .flex()
-                            .gap(px(mt::SPACE_3))
-                            .px(px(mt::SPACE_3))
-                            .text_size(px(mt::TEXT_XS))
+                            .gap(u(mt::SPACE_3))
+                            .px(u(mt::SPACE_3))
+                            .text_size(u(mt::TEXT_XS))
                             .text_color(t.muted)
                             .child(div().flex_1().child("original"))
                             .child(div().flex_1().child("your build")),
                     )
-                    .child(div().mono().text_size(px(mt::CODE)).line_height(px(mt::ROW_CODE)).children(rows))
+                    .child(div().mono().text_size(u(mt::CODE)).line_height(u(mt::ROW_CODE)).children(rows))
             }
         };
         div().id("match").flex_1().overflow_y_scroll().flex().flex_col().child(head).child(body).into_any_element()
@@ -600,6 +666,7 @@ impl Workbench {
     fn open_prompt(&mut self, kind: PromptKind) {
         let text = match kind {
             PromptKind::Args => self.args.clone(),
+            PromptKind::Palette => String::new(),
             PromptKind::Asm { addr } => self
                 .function()
                 .insns
@@ -608,21 +675,27 @@ impl Workbench {
                 .map(|i| format!("{} {}", i.mnemonic, i.operands).trim_end().to_owned())
                 .unwrap_or_default(),
         };
-        self.prompt = Some(Prompt { kind, text, error: None });
+        self.prompt = Some(Prompt { kind, text, error: None, pick: 0 });
     }
 
-    fn prompt_key(&mut self, ev: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+    fn prompt_key(&mut self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = &mut self.prompt else { return };
         let k = &ev.keystroke;
         match k.key.as_str() {
             "escape" => self.prompt = None,
-            "enter" => self.submit_prompt(cx),
+            "enter" => self.submit_prompt(window, cx),
+            "up" => prompt.pick = prompt.pick.saturating_sub(1),
+            "down" => prompt.pick += 1,
             "backspace" => {
                 prompt.text.pop();
+                prompt.pick = 0;
             }
             _ if k.modifiers.control || k.modifiers.alt => return,
             _ => match &k.key_char {
-                Some(c) => prompt.text.push_str(c),
+                Some(c) => {
+                    prompt.text.push_str(c);
+                    prompt.pick = 0;
+                }
                 None => return,
             },
         }
@@ -630,9 +703,118 @@ impl Workbench {
         cx.notify();
     }
 
-    fn submit_prompt(&mut self, cx: &mut Context<Self>) {
+    /// Palette entries for `query`, best first: an address, then commands and functions.
+    fn palette_items(&self, query: &str) -> Vec<PaletteItem> {
+        let q = query.trim();
+        let mut items: Vec<(i32, PaletteItem)> = Vec::new();
+        let hex = q.strip_prefix("0x").unwrap_or(q);
+        if let Ok(addr) = u64::from_str_radix(hex, 16)
+            && let Some(f) = self.analysis.function_containing(addr)
+        {
+            let label = format!("Go to {addr:x}");
+            items.push((i32::MAX, PaletteItem { label, hint: format!("{}+0x{:x}", f.name, addr - f.addr), act: PaletteAct::Goto(addr) }));
+        }
+        for (label, hint, action) in palette_commands() {
+            if let Some(score) = fuzzy(q, label) {
+                items.push((score + 2, PaletteItem { label: label.to_owned(), hint: hint.to_owned(), act: PaletteAct::Run(action) }));
+            }
+        }
+        for f in &self.analysis.functions {
+            if let Some(score) = fuzzy(q, &f.name) {
+                let item = PaletteItem { label: f.name.clone(), hint: format!("function {:x}", f.addr), act: PaletteAct::Goto(f.addr) };
+                items.push((score, item));
+            }
+        }
+        items.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        items.into_iter().take(14).map(|(_, i)| i).collect()
+    }
+
+    /// The palette overlay, when open.
+    fn palette(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.prompt.as_ref().filter(|p| p.kind == PromptKind::Palette)?;
+        let items = self.palette_items(&p.text);
+        let pick = p.pick.min(items.len().saturating_sub(1));
+        let list = items.into_iter().enumerate().map(|(ix, item)| {
+            div()
+                .id(("pal", ix))
+                .h(u(mt::ROW_LIST + 4.0))
+                .flex()
+                .items_center()
+                .px(u(mt::SPACE_3))
+                .cursor_pointer()
+                .when_selected(ix == pick, t)
+                .child(div().flex_1().text_color(t.fg).child(item.label))
+                .child(div().text_size(u(mt::TEXT_XS)).text_color(t.muted).child(item.hint))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(prompt) = &mut this.prompt {
+                        prompt.pick = ix;
+                    }
+                    this.submit_prompt(window, cx);
+                    cx.notify();
+                }))
+        });
+        Some(
+            div()
+                .absolute()
+                .top(u(72.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w(u(560.0))
+                        .flex()
+                        .flex_col()
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border)
+                        .rounded(u(mt::RADIUS_SM))
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .px(u(mt::SPACE_3))
+                                .py(u(mt::SPACE_2))
+                                .border_b_1()
+                                .border_color(t.border)
+                                .text_color(if p.text.is_empty() { t.muted } else { t.fg })
+                                .child(if p.text.is_empty() {
+                                    "Command, function or address…".to_owned()
+                                } else {
+                                    format!("{}▏", p.text)
+                                }),
+                        )
+                        .child(div().py(u(mt::SPACE_1)).children(list)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Opens the function holding `addr` with the cursor on it.
+    fn goto(&mut self, addr: u64) {
+        let Some(ix) = self.analysis.functions.iter().position(|f| f.contains(addr)) else { return };
+        self.open_function(ix);
+        self.select_addr(addr);
+        if let Some(row) = self.rows.iter().position(|r| matches!(r, Row::Insn(i) if self.function().insns[*i].addr == addr)) {
+            self.listing_scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
+    fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.prompt.take() else { return };
         match prompt.kind {
+            PromptKind::Palette => {
+                let mut items = self.palette_items(&prompt.text);
+                if items.is_empty() {
+                    self.prompt = Some(prompt);
+                    return;
+                }
+                let pick = prompt.pick.min(items.len() - 1);
+                match items.swap_remove(pick).act {
+                    PaletteAct::Run(action) => window.dispatch_action(action, cx),
+                    PaletteAct::Goto(addr) => self.goto(addr),
+                }
+            }
             PromptKind::Args => {
                 self.args = prompt.text.trim().to_owned();
                 self.emulate_current(cx);
@@ -803,7 +985,7 @@ impl Workbench {
 
 /// The 2px accent bar plus tint of a selected or linked code row.
 fn code_row(t: &Theme, selected: bool, linked: bool) -> gpui::Div {
-    let row = div().h(px(mt::ROW_CODE)).flex().items_center().border_l_2().whitespace_nowrap();
+    let row = div().h(u(mt::ROW_CODE)).flex().items_center().border_l_2().whitespace_nowrap();
     if selected {
         row.bg(t.accent_tint_2).border_color(t.accent)
     } else if linked {
@@ -818,6 +1000,28 @@ fn styled(text: String, spans: Spans, t: &Theme) -> StyledText {
 }
 
 /// A panel header with tabs; the first is active.
+/// One design pixel (the unit of `metric` and the tokens) as a rem, so the whole UI follows
+/// the window's rem size.
+fn u(v: f32) -> gpui::Rems {
+    gpui::rems(v / 16.0)
+}
+
+const SCALE_STEPS: [f32; 9] = [0.75, 0.85, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5];
+
+/// `SONDA_SCALE` (e.g. `1.25`), else 1.
+fn initial_scale() -> f32 {
+    std::env::var("SONDA_SCALE").ok().and_then(|s| s.parse().ok()).filter(|s: &f32| (0.5..=3.0).contains(s)).unwrap_or(1.0)
+}
+
+/// The next zoom step above (`dir` 1) or below (`dir` -1) `scale`.
+fn zoom_step(scale: f32, dir: i32) -> f32 {
+    if dir > 0 {
+        SCALE_STEPS.iter().copied().find(|&s| s > scale + 0.001).unwrap_or(scale)
+    } else {
+        SCALE_STEPS.iter().rev().copied().find(|&s| s < scale - 0.001).unwrap_or(scale)
+    }
+}
+
 /// Monospace advance of `metric::CODE` text (JetBrains Mono is 0.6 em wide).
 const CODE_CHAR_W: f32 = mt::CODE * 0.6;
 
@@ -832,16 +1036,16 @@ fn panel_header(t: &Theme, tabs: &[&'static str], right: Option<AnyElement>) -> 
 /// A panel header whose tab `active` is current.
 fn panel_header_at(t: &Theme, tabs: &[&'static str], active_ix: usize, right: Option<AnyElement>) -> gpui::Div {
     div()
-        .h(px(mt::H_PANELHD))
+        .h(u(mt::H_PANELHD))
         .flex_none()
         .flex()
         .items_end()
-        .gap(px(mt::SPACE_4))
-        .px(px(mt::SPACE_3))
+        .gap(u(mt::SPACE_4))
+        .px(u(mt::SPACE_3))
         .bg(t.surface)
         .border_b_1()
         .border_color(t.border)
-        .text_size(px(mt::TEXT_SM))
+        .text_size(u(mt::TEXT_SM))
         .children(tabs.iter().enumerate().map(|(i, &tab)| {
             let active = i == active_ix;
             div()
@@ -860,11 +1064,11 @@ fn panel_header_at(t: &Theme, tabs: &[&'static str], active_ix: usize, right: Op
 
 fn badge(t: &Theme, text: &'static str, color: Rgba) -> gpui::Div {
     div()
-        .px(px(4.0))
-        .rounded(px(mt::RADIUS_XS))
+        .px(u(4.0))
+        .rounded(u(mt::RADIUS_XS))
         .bg(t.surface_3)
         .text_color(color)
-        .text_size(px(mt::TEXT_MICRO))
+        .text_size(u(mt::TEXT_MICRO))
         .font_weight(weight::MEDIUM)
         .child(text)
 }
@@ -881,12 +1085,12 @@ impl Workbench {
 
     fn titlebar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .h(px(mt::H_TITLEBAR))
+            .h(u(mt::H_TITLEBAR))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(mt::SPACE_4))
-            .px(px(mt::SPACE_3))
+            .gap(u(mt::SPACE_4))
+            .px(u(mt::SPACE_3))
             .bg(t.surface)
             .border_b_1()
             .border_color(t.border)
@@ -896,10 +1100,10 @@ impl Workbench {
             .child(
                 div()
                     .id("theme")
-                    .px(px(mt::SPACE_2))
-                    .py(px(2.0))
-                    .rounded(px(mt::RADIUS_SM))
-                    .text_size(px(mt::TEXT_SM))
+                    .px(u(mt::SPACE_2))
+                    .py(u(2.0))
+                    .rounded(u(mt::RADIUS_SM))
+                    .text_size(u(mt::TEXT_SM))
                     .text_color(t.muted)
                     .cursor_pointer()
                     .hover(|s| s.bg(t.surface_2).text_color(t.fg))
@@ -911,7 +1115,7 @@ impl Workbench {
     /// The overview band: every function of the file, coloured by kind, the current one marked.
     fn band(&self, t: &Theme) -> impl IntoElement {
         div()
-            .h(px(mt::H_BAND))
+            .h(u(mt::H_BAND))
             .flex_none()
             .flex()
             .bg(t.band_undef)
@@ -923,7 +1127,7 @@ impl Workbench {
                 };
                 div()
                     .flex_grow(f.size.max(1) as f32)
-                    .flex_basis(px(0.0))
+                    .flex_basis(u(0.0))
                     .bg(color)
                     .border_r_1()
                     .border_color(t.bg)
@@ -934,7 +1138,7 @@ impl Workbench {
     fn function_list(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.analysis.functions.len();
         div()
-            .w(px(240.0))
+            .w(u(240.0))
             .flex_none()
             .flex()
             .flex_col()
@@ -944,25 +1148,25 @@ impl Workbench {
             .child(panel_header(
                 t,
                 &["Functions", "Names", "Segments"],
-                Some(div().text_color(t.meta).text_size(px(mt::TEXT_XS)).child(format!("{count}")).into_any_element()),
+                Some(div().text_color(t.meta).text_size(u(mt::TEXT_XS)).child(format!("{count}")).into_any_element()),
             ))
             .child(
                 div()
                     .id("functions")
                     .flex_1()
                     .overflow_y_scroll()
-                    .py(px(mt::SPACE_1))
+                    .py(u(mt::SPACE_1))
                     .children(self.analysis.functions.iter().enumerate().map(|(ix, f)| {
                         let current = ix == self.current;
                         let name_color = if f.kind == FunctionKind::Import { t.syn_import } else { t.fg_2 };
                         div()
                             .id(("fn", ix))
-                            .h(px(mt::ROW_LIST))
+                            .h(u(mt::ROW_LIST))
                             .flex()
                             .items_center()
-                            .gap(px(mt::SPACE_2))
-                            .px(px(mt::SPACE_2))
-                            .text_size(px(mt::TEXT_SM))
+                            .gap(u(mt::SPACE_2))
+                            .px(u(mt::SPACE_2))
+                            .text_size(u(mt::TEXT_SM))
                             .cursor_pointer()
                             .when_selected(current, t)
                             .children(match f.kind {
@@ -993,7 +1197,7 @@ impl Workbench {
                             )
                             .child(
                                 div()
-                                    .w(px(32.0))
+                                    .w(u(32.0))
                                     .flex()
                                     .justify_end()
                                     .mono()
@@ -1019,7 +1223,7 @@ impl Workbench {
                 let name = self.analysis.names.get(&a).map_or("", String::as_str);
                 let text = format!("{prefix}{name}:");
                 let spans = vec![(0..prefix.len(), Role::Addr), (prefix.len()..prefix.len() + name.len(), Role::Name)];
-                code_row(t, false, false).pl(px(mt::GUTTER_W)).child(styled(text, spans, t)).into_any_element()
+                code_row(t, false, false).pl(u(mt::GUTTER_W)).child(styled(text, spans, t)).into_any_element()
             }
             Row::Insn(ix) => {
                 let insn = &f.insns[ix];
@@ -1051,12 +1255,12 @@ impl Workbench {
                     .cursor_pointer()
                     .child(
                         div()
-                            .w(px(mt::GUTTER_W))
+                            .w(u(mt::GUTTER_W))
                             .flex_none()
                             .flex()
                             .justify_center()
-                            .children(ran.then(|| div().size(px(5.0)).rounded_full().bg(t.success)))
-                            .children(patched.then(|| div().w(px(2.0)).h(px(mt::ROW_CODE - 4.0)).bg(t.warn))),
+                            .children(ran.then(|| div().size(u(5.0)).rounded_full().bg(t.success)))
+                            .children(patched.then(|| div().w(u(2.0)).h(u(mt::ROW_CODE - 4.0)).bg(t.warn))),
                     )
                     .child(styled(text, spans, t))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1081,7 +1285,7 @@ impl Workbench {
         )
         .track_scroll(&self.listing_scroll)
         .flex_1()
-        .py(px(mt::SPACE_2));
+        .py(u(mt::SPACE_2));
         div()
             .flex_1()
             .min_w_0()
@@ -1096,7 +1300,7 @@ impl Workbench {
                 usize::from(self.graph),
                 Some(
                     div()
-                        .text_size(px(mt::TEXT_XS))
+                        .text_size(u(mt::TEXT_XS))
                         .text_color(t.muted)
                         .child(format!("{section} › {}", f.name))
                         .into_any_element(),
@@ -1109,8 +1313,8 @@ impl Workbench {
                     .flex()
                     .flex_col()
                     .mono()
-                    .text_size(px(mt::CODE))
-                    .line_height(px(mt::ROW_CODE))
+                    .text_size(u(mt::CODE))
+                    .line_height(u(mt::ROW_CODE))
                     .text_color(t.syn_text)
                     .child(if self.graph { self.graph_view(t, cx).into_any_element() } else { rows.into_any_element() }),
             )
@@ -1123,6 +1327,7 @@ impl Workbench {
         let f = self.function();
         let l = &self.layout;
         let margin = mt::SPACE_4;
+        let scale = self.scale;
         let edges: Vec<(Vec<(f32, f32)>, Rgba)> = l
             .edges
             .iter()
@@ -1141,8 +1346,8 @@ impl Workbench {
             |_, _, _| {},
             move |bounds, _, window, _| {
                 for (points, color) in edges {
-                    let mut path = gpui::PathBuilder::stroke(px(1.0));
-                    let at = |(x, y): (f32, f32)| gpui::point(bounds.origin.x + px(x + margin), bounds.origin.y + px(y + margin));
+                    let mut path = gpui::PathBuilder::stroke(px(scale));
+                    let at = |(x, y): (f32, f32)| gpui::point(bounds.origin.x + px((x + margin) * scale), bounds.origin.y + px((y + margin) * scale));
                     let Some(first) = points.first() else { continue };
                     path.move_to(at(*first));
                     for p in &points[1..] {
@@ -1171,14 +1376,14 @@ impl Workbench {
             let block = &f.blocks[n.block];
             div()
                 .absolute()
-                .left(px(n.x + margin))
-                .top(px(n.y + margin))
-                .w(px(n.w))
-                .h(px(n.h))
+                .left(u(n.x + margin))
+                .top(u(n.y + margin))
+                .w(u(n.w))
+                .h(u(n.h))
                 .bg(t.surface)
                 .border_1()
                 .border_color(if block.contains(self.sel.cursor.unwrap_or(u64::MAX)) { t.accent } else { t.border })
-                .rounded(px(mt::RADIUS_SM))
+                .rounded(u(mt::RADIUS_SM))
                 .opacity(if block.reachable { 1.0 } else { 0.5 })
                 .flex()
                 .flex_col()
@@ -1195,8 +1400,8 @@ impl Workbench {
                     let linked = self.sel.addrs.contains(&addr);
                     div()
                         .id(("g", addr as usize))
-                        .h(px(mt::ROW_CODE))
-                        .px(px(CODE_CHAR_W))
+                        .h(u(mt::ROW_CODE))
+                        .px(u(CODE_CHAR_W))
                         .whitespace_nowrap()
                         .cursor_pointer()
                         .when_selected(selected || linked, t)
@@ -1210,8 +1415,8 @@ impl Workbench {
         div().id("graph").flex_1().overflow_scroll().child(
             div()
                 .relative()
-                .w(px(l.width + 2.0 * margin))
-                .h(px(l.height + 2.0 * margin))
+                .w(u(l.width + 2.0 * margin))
+                .h(u(l.height + 2.0 * margin))
                 .child(edges)
                 .children(nodes),
         )
@@ -1223,17 +1428,18 @@ impl Workbench {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .px(px(mt::SPACE_3))
-            .py(px(mt::SPACE_2))
+            .gap(u(2.0))
+            .px(u(mt::SPACE_3))
+            .py(u(mt::SPACE_2))
             .bg(t.surface)
             .border_t_1()
             .border_color(t.border)
-            .text_size(px(mt::TEXT_XS))
+            .text_size(u(mt::TEXT_XS))
             .text_color(t.muted);
         let here = self.function().addr;
-        if let Some(p) = &self.prompt {
+        if let Some(p) = self.prompt.as_ref().filter(|p| p.kind != PromptKind::Palette) {
             let label = match p.kind {
+                PromptKind::Palette => String::new(),
                 PromptKind::Args => "Arguments (\"text\", 0x10, buf:64, hex:dead; empty = buffers)".to_owned(),
                 PromptKind::Asm { addr } => format!("Assemble at {addr:x} (Enter patches, Esc cancels)"),
             };
@@ -1242,9 +1448,9 @@ impl Workbench {
                 .child(
                     div()
                         .mono()
-                        .px(px(mt::SPACE_2))
-                        .py(px(2.0))
-                        .rounded(px(mt::RADIUS_SM))
+                        .px(u(mt::SPACE_2))
+                        .py(u(2.0))
+                        .rounded(u(mt::RADIUS_SM))
                         .bg(t.panel)
                         .border_1()
                         .border_color(t.accent)
@@ -1290,20 +1496,20 @@ impl Workbench {
         let header_right = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
-            .text_size(px(mt::TEXT_XS))
+            .gap(u(6.0))
+            .text_size(u(mt::TEXT_XS))
             .text_color(t.muted)
-            .child(div().size(px(6.0)).rounded_full().bg(self.decomp_color(t)))
+            .child(div().size(u(6.0)).rounded_full().bg(self.decomp_color(t)))
             .child(self.decomp.label());
         let body: AnyElement = match pseudo {
             Some(p) => div()
                 .id("pseudocode")
                 .flex_1()
                 .overflow_y_scroll()
-                .py(px(mt::SPACE_2))
+                .py(u(mt::SPACE_2))
                 .mono()
-                .text_size(px(mt::CODE))
-                .line_height(px(mt::ROW_CODE))
+                .text_size(u(mt::CODE))
+                .line_height(u(mt::ROW_CODE))
                 .text_color(t.syn_text)
                 .children(p.code.lines().enumerate().map(|(i, line)| {
                     let n = i + 1;
@@ -1314,11 +1520,11 @@ impl Workbench {
                     let row = if mapped { row.cursor_pointer() } else { row };
                     row.child(
                             div()
-                                .w(px(40.0))
+                                .w(u(40.0))
                                 .flex_none()
                                 .flex()
                                 .justify_end()
-                                .pr(px(mt::SPACE_3))
+                                .pr(u(mt::SPACE_3))
                                 .text_color(if linked { t.fg_2 } else { t.meta })
                                 .child(format!("{n}")),
                         )
@@ -1341,9 +1547,9 @@ impl Workbench {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(mt::SPACE_1))
+                .gap(u(mt::SPACE_1))
                 .child(div().text_color(t.fg).font_weight(weight::MEDIUM).child("No pseudocode"))
-                .child(div().text_color(t.muted).text_size(px(mt::TEXT_SM)).child(match f.kind {
+                .child(div().text_color(t.muted).text_size(u(mt::TEXT_SM)).child(match f.kind {
                     FunctionKind::Import => SharedString::from("Imported function: its code lives in a shared library."),
                     FunctionKind::Thunk => "PLT thunk: a jump to an imported function.".into(),
                     FunctionKind::Code => match &self.decomp {
@@ -1390,16 +1596,16 @@ impl Workbench {
             n => format!("linked: {n} lines"),
         };
         div()
-            .h(px(mt::H_STATUS))
+            .h(u(mt::H_STATUS))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(mt::SPACE_4))
-            .px(px(mt::SPACE_3))
+            .gap(u(mt::SPACE_4))
+            .px(u(mt::SPACE_3))
             .bg(t.surface)
             .border_t_1()
             .border_color(t.border)
-            .text_size(px(mt::TEXT_XS))
+            .text_size(u(mt::TEXT_XS))
             .text_color(t.muted)
             .child(div().mono().text_color(t.fg_2).child(addr))
             .child(div().mono().child(place))
@@ -1409,6 +1615,7 @@ impl Workbench {
                 div().text_color(t.warn).child(format!("{n} patch{}", if n == 1 { "" } else { "es" }))
             }))
             .children(self.saved.clone().map(|s| div().child(s)))
+            .children(((self.scale - 1.0).abs() > 0.001).then(|| div().child(format!("{:.0}%", self.scale * 100.0))))
             .child(div().child(match &self.symbols {
                 SymState::Looking => "symbols: looking…".to_owned(),
                 SymState::Found(s) => s.clone(),
@@ -1420,8 +1627,8 @@ impl Workbench {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(div().size(px(6.0)).rounded_full().bg(self.decomp_color(t)))
+                    .gap(u(6.0))
+                    .child(div().size(u(6.0)).rounded_full().bg(self.decomp_color(t)))
                     .child(self.decomp.label()),
             )
             .child(div().child(format!("{} {}", self.bin.format, self.bin.machine)))
@@ -1448,12 +1655,17 @@ trait StateExt: Styled + Sized {
 impl<E: Styled> StateExt for E {}
 
 impl Render for Workbench {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.theme();
+        window.set_rem_size(px(16.0 * self.scale));
         div()
             .track_focus(&self.focus)
             .key_context(if self.prompt.is_some() { "Prompt" } else { "Workbench" })
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| this.prompt_key(ev, cx)))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| this.prompt_key(ev, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenPalette, _, cx| {
+                this.open_prompt(PromptKind::Palette);
+                cx.notify();
+            }))
             .on_action(cx.listener(|_, _: &ToggleTheme, _, cx| {
                 let next = cx.theme().toggled();
                 cx.set_global(next);
@@ -1485,6 +1697,18 @@ impl Render for Workbench {
                 this.graph = !this.graph;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+                this.scale = zoom_step(this.scale, 1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+                this.scale = zoom_step(this.scale, -1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.scale = 1.0;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleMatch, _, cx| {
                 this.toggle_match(cx);
                 cx.notify();
@@ -1498,11 +1722,12 @@ impl Render for Workbench {
                 cx.notify();
             }))
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(t.bg)
             .font_family(FONT_UI)
-            .text_size(px(mt::TEXT_BASE))
+            .text_size(u(mt::TEXT_BASE))
             .text_color(t.fg_2)
             .child(self.titlebar(&t, cx))
             .child(self.band(&t))
@@ -1516,6 +1741,7 @@ impl Render for Workbench {
                     .child(self.pseudocode_panel(&t, cx)),
             )
             .child(self.status_bar(&t))
+            .children(self.palette(&t, cx))
     }
 }
 
@@ -1533,5 +1759,26 @@ mod tests {
         assert_eq!(rename_subs("v1 = sub_1380(argv[1],sub_1400);", names), "v1 = verify(argv[1],decrypt);");
         // Unknown address, part of a longer identifier, or not hex: left alone.
         assert_eq!(rename_subs("sub_9999(); my_sub_1380; sub_1380x; sub_", names), "sub_9999(); my_sub_1380; sub_1380x; sub_");
+    }
+
+    #[test]
+    fn zoom_steps_clamp_at_both_ends() {
+        use super::zoom_step;
+        assert_eq!(zoom_step(1.0, 1), 1.1);
+        assert_eq!(zoom_step(1.0, -1), 0.85);
+        assert_eq!(zoom_step(2.5, 1), 2.5);
+        assert_eq!(zoom_step(0.75, -1), 0.75);
+        // A SONDA_SCALE between steps snaps to the neighbouring step.
+        assert_eq!(zoom_step(1.3, 1), 1.5);
+        assert_eq!(zoom_step(1.3, -1), 1.25);
+    }
+
+    #[test]
+    fn fuzzy_prefers_contiguous_and_word_starts() {
+        use super::fuzzy;
+        assert!(fuzzy("xyz", "verify").is_none());
+        assert!(fuzzy("graph", "Toggle graph view") > fuzzy("graph", "Go to main replace hex"));
+        assert!(fuzzy("emu", "Emulate function") > fuzzy("emu", "some main use"));
+        assert!(fuzzy("", "anything").is_some());
     }
 }
