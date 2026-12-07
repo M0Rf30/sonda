@@ -1,0 +1,209 @@
+/* ─────────────────────────────────────────────────────────────────────────
+ * design/system/sonda/tokens.css
+ *
+ * sonda: disassembler, decompiler (Kuna) and debugger on gpui-ce.
+ * Derived from OpenDesign's linear-app package: luminance stepping instead
+ * of shadows, whisper borders, Inter at 400/510/590, one indigo-violet
+ * accent. Adapted for a dense, keyboard-first desktop tool:
+ *   - compact type (12–13px UI, 13px code) and a 20px code row;
+ *   - the chrome is achromatic; chroma lives in the code (syntax roles) and
+ *     in debugger state (pc, breakpoint), never in decoration;
+ *   - two themes, same roles: dark (default) and light.
+ *
+ * These names are the contract for the gpui-ce theme struct (one field per
+ * custom property, same name in snake_case).
+ * ─────────────────────────────────────────────────────────────────── */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* ─── Surface (luminance steps, deepest first) ─────────────────── */
+  --bg:          #08090a;   /* window canvas, behind panels */
+  --panel:       #0f1011;   /* panel bodies: listing, pseudocode, lists */
+  --surface:     #16171a;   /* panel headers, toolbars, inputs */
+  --surface-2:   #1d1e21;   /* hover rows, popovers, menus */
+  --surface-3:   #26272b;   /* pressed, selected-unfocused */
+  --overlay:     rgba(0, 0, 0, 0.62);
+
+  /* ─── Foreground ───────────────────────────────────────────────── */
+  --fg:    #f7f8f8;          /* primary text, flow mnemonics */
+  --fg-2:  #d0d6e0;          /* body, mnemonics, pseudocode text */
+  --muted: #8a8f98;          /* labels, comments, metadata */
+  --meta:  #6c717a;          /* addresses, bytes, disabled (4.0:1 on --panel, ≥13px mono only) */
+
+  /* ─── Border ───────────────────────────────────────────────────── */
+  --border:      rgba(255, 255, 255, 0.08);
+  --border-soft: rgba(255, 255, 255, 0.05);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  /* ─── Accent (where you are: focus, selection, active tab, primary) */
+  --accent:        #5e6ad2;  /* fills: primary button, active tab bar */
+  --accent-fg:     #8a93ff;  /* accent text/icons on dark */
+  --accent-on:     #ffffff;
+  --accent-hover:  #828fff;
+  --accent-tint:   rgba(113, 112, 255, 0.16);  /* selection, linked lines */
+  --accent-tint-2: rgba(113, 112, 255, 0.28);  /* selection under focus */
+
+  /* ─── Semantic ─────────────────────────────────────────────────── */
+  --success: #3fb950;
+  --warn:    #e3b341;
+  --danger:  #f0524f;
+  --success-tint: rgba(63, 185, 80, 0.14);
+  --warn-tint:    rgba(227, 179, 65, 0.14);
+  --danger-tint:  rgba(240, 82, 79, 0.14);
+
+  /* ─── Debugger state ───────────────────────────────────────────── */
+  --pc:        #e3b341;                 /* instruction pointer marker */
+  --pc-tint:   rgba(227, 179, 65, 0.16);/* current line */
+  --bp:        #f0524f;                 /* breakpoint dot */
+  --bp-tint:   rgba(240, 82, 79, 0.12); /* breakpoint line */
+  --changed:   #f0883e;                 /* register/memory changed since last stop */
+
+  /* ─── Code syntax roles (listing, pseudocode, hex) ─────────────── */
+  --syn-text:     var(--fg-2);   /* punctuation, operators, plain mnemonics */
+  --syn-flow:     var(--fg);     /* call / jmp / jcc / ret: brighter, weight 510 */
+  --syn-keyword:  var(--fg);     /* if / while / return: weight 590, no hue */
+  --syn-register: #b4bccb;       /* rax, rdi …: calm, they are everywhere */
+  --syn-name:     #79b8ff;       /* functions, labels, globals: the thing you click */
+  --syn-import:   #c39bff;       /* imported symbols */
+  --syn-number:   #6fd3b8;       /* immediates, displacements */
+  --syn-string:   #e8c37b;       /* string literals and string comments */
+  --syn-type:     #8fcf9a;       /* C types in pseudocode */
+  --syn-local:    #f0b4cf;       /* locals / params in pseudocode */
+  --syn-comment:  var(--muted);  /* ; comments, // comments, xref notes */
+  --syn-addr:     var(--meta);   /* address and byte columns */
+  --syn-unknown:  #f0883e;       /* undefined bytes, unresolved jumps, warnings */
+
+  /* ─── Graph edges (IDA convention) ─────────────────────────────── */
+  --edge-taken:       var(--success);
+  --edge-fallthrough: var(--danger);
+  --edge-always:      #79b8ff;
+  --edge-back:        var(--warn);
+
+  /* ─── Overview band (address-space strip) ──────────────────────── */
+  --band-code:    #4a78c2;
+  --band-lib:     #3f8f87;   /* library function (FLIRT/FID) */
+  --band-data:    #8a8f98;
+  --band-undef:   #3a2f25;
+  --band-ext:     #8a68c8;   /* imports / externs */
+
+  /* ─── Elevation ────────────────────────────────────────────────── */
+  --elev-popover:
+    0 0 0 1px var(--border-strong),
+    0 8px 24px rgba(0, 0, 0, 0.45),
+    0 2px 6px rgba(0, 0, 0, 0.3);
+  --focus-ring: 0 0 0 2px color-mix(in oklab, var(--accent-fg), transparent 35%);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg:        #eceef0;
+  --panel:     #ffffff;
+  --surface:   #f6f7f8;
+  --surface-2: #eef0f2;
+  --surface-3: #e3e6ea;
+  --overlay:   rgba(20, 22, 26, 0.32);
+
+  --fg:    #111214;
+  --fg-2:  #2c3036;
+  --muted: #646a73;
+  --meta:  #737881;
+
+  --border:        rgba(15, 18, 22, 0.10);
+  --border-soft:   rgba(15, 18, 22, 0.06);
+  --border-strong: rgba(15, 18, 22, 0.18);
+
+  --accent:        #5e6ad2;
+  --accent-fg:     #4a55c0;
+  --accent-on:     #ffffff;
+  --accent-hover:  #4d58c4;
+  --accent-tint:   rgba(94, 106, 210, 0.11);
+  --accent-tint-2: rgba(94, 106, 210, 0.20);
+
+  --success: #1f883d;
+  --warn:    #9a6700;
+  --danger:  #cf222e;
+  --success-tint: rgba(31, 136, 61, 0.10);
+  --warn-tint:    rgba(154, 103, 0, 0.10);
+  --danger-tint:  rgba(207, 34, 46, 0.09);
+
+  --pc:      #b07d00;
+  --pc-tint: rgba(212, 167, 44, 0.20);
+  --bp:      #cf222e;
+  --bp-tint: rgba(207, 34, 46, 0.08);
+  --changed: #bc4c00;
+
+  --syn-register: #4b5563;
+  --syn-name:     #0b5cad;
+  --syn-import:   #7a3fc0;
+  --syn-number:   #0a7a63;
+  --syn-string:   #8a5a00;
+  --syn-type:     #2d7a3a;
+  --syn-local:    #a3336b;
+  --syn-unknown:  #bc4c00;
+
+  --edge-always: #0b5cad;
+
+  --band-code:  #5b8bd6;
+  --band-lib:   #3f9f95;
+  --band-data:  #9aa0a8;
+  --band-undef: #e3d6c3;
+  --band-ext:   #9a7ad6;
+
+  --elev-popover:
+    0 0 0 1px var(--border-strong),
+    0 12px 28px rgba(15, 18, 22, 0.16),
+    0 2px 6px rgba(15, 18, 22, 0.08);
+}
+
+:root {
+  /* ─── Typography ───────────────────────────────────────────────── */
+  --font-ui:   "Inter Variable", "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "JetBrains Mono NL", ui-monospace, monospace;
+  --ui-features: "cv01", "ss03";
+  --mono-features: "calt" 0, "zero" 1;   /* no ligatures in code; slashed zero */
+
+  --text-micro: 10px;   /* overline labels, badges */
+  --text-xs:    11px;   /* status bar, kbd hints, column headers */
+  --text-sm:    12px;   /* panel lists, menus, buttons */
+  --text-base:  13px;   /* default UI text, dialogs */
+  --text-lg:    15px;   /* dialog titles, palette input */
+  --text-xl:    20px;   /* start screen headings */
+  --text-2xl:   28px;   /* start screen wordmark */
+  --code:       13px;   /* listing, pseudocode, hex (user-scalable) */
+
+  --w-regular: 400;
+  --w-medium:  510;
+  --w-strong:  590;
+
+  /* ─── Metrics ──────────────────────────────────────────────────── */
+  --row-code:   20px;   /* listing / pseudocode / hex line */
+  --row-list:   24px;   /* function list, tables */
+  --h-titlebar: 38px;   /* window title + tabs + menu */
+  --h-toolbar:  34px;
+  --h-panelhd:  28px;   /* panel header with tabs */
+  --h-status:   24px;
+  --h-band:     10px;   /* overview band */
+  --gutter-w:   14px;   /* bp / pc gutter */
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius-xs:   3px;   /* kbd, badges */
+  --radius-sm:   5px;   /* buttons, inputs, tabs */
+  --radius-md:   8px;   /* popovers, menus */
+  --radius-lg:   12px;  /* dialogs, palette */
+  --radius-pill: 9999px;
+
+  /* ─── Motion ───────────────────────────────────────────────────── */
+  --motion-fast: 90ms;   /* hover, press */
+  --motion-base: 160ms;  /* popovers, palette */
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+}

@@ -1,0 +1,25 @@
+//! sonda's analysis core: loads a binary, finds its functions, disassembles them and records
+//! cross-references and strings. The UI, the decompiler bridge and the debugger build on the
+//! [`Analysis`] it produces.
+//!
+//! Supported so far: ELF64 x86-64 (executables and PIE), disassembled with iced-x86.
+
+mod analysis;
+mod binary;
+mod disasm;
+
+pub use analysis::{Analysis, Function, FunctionKind, StringLit, Xref, XrefKind};
+pub use binary::{Binary, FileKind, Section};
+pub use disasm::{Flow, Insn};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("cannot read {path}: {source}")]
+    Io { path: String, source: std::io::Error },
+    #[error("not a supported binary: {0}")]
+    Parse(#[from] object::Error),
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;

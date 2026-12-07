@@ -1,0 +1,16 @@
+[package]
+name = "sonda-gpui"
+description = "sonda on gpui-ce: the design system's theme and a preview window built from the licchk sample"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+sonda-core = { path = "../sonda-core" }
+gpui.workspace = true
+gpui_platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+tracing-subscriber.workspace = true

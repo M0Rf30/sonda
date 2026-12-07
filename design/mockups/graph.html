@@ -1,0 +1,522 @@
+<!doctype html>
+<!--
+  sonda · function graph (Space)
+  ?state=populated  (default) sub_1280, 15 blocks, loop header loc_12f4 selected, pseudocode linked
+  ?state=loading    graph and pseudocode still computing: skeleton nodes, no edges yet
+  ?state=huge       edge case, BEHAVIOUR SPEC: past 1,000 blocks the graph shows the first 1,000 and offers the listing.
+                    The real 15-block graph stands in, drawn at overview level of detail.
+  ?state=error      unresolved indirect jump. EXAMPLE: sub_1280 has none; the last instruction of the entry block is
+                    replaced by `jmp rax` to show the marker, the chip and the stub edge.
+  ?theme=light|dark
+  Interactions (real): drag pans, wheel pans, Ctrl+wheel zooms at the pointer, Ctrl +/-/0, minimap click/drag,
+  click a block to select it (pseudocode follows), hover a block to highlight its edges, hover a pseudocode line to
+  tint the blocks it came from.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>sonda · graph</title>
+<link rel="stylesheet" href="shell.css">
+<style>
+  .fnlist td.n { color: var(--fg-2); }
+  .fnlist td.n .t-imp { color: var(--syn-import); }
+  .filter .kbd { white-space: nowrap; }
+  .workspace { --right-w: 420px; }
+  .crumbs { display: flex; align-items: center; gap: 4px; font-size: var(--text-sm); color: var(--muted); padding: 0 8px; }
+  .crumbs b { color: var(--fg); font-weight: var(--w-medium); font-family: var(--font-mono); font-size: 12px; }
+  .kuna-meta { display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--muted); padding: 0 6px; }
+
+  /* legend in the graph header */
+  .legend { display: flex; align-items: center; gap: 12px; padding: 0 8px; font-size: var(--text-xs); color: var(--muted); font-weight: var(--w-medium); }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+  .legend i { width: 14px; height: 0; border-top: 2px solid var(--c); display: inline-block; }
+
+  /* status strip under the header (loading / huge / error) */
+  .strip { flex: none; display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 5px 12px; background: var(--surface); border-bottom: 1px solid var(--border-soft); font-size: var(--text-sm); color: var(--fg-2); }
+  .strip svg { width: 16px; height: 16px; flex: none; }
+  .strip .warn-i { color: var(--warn); }
+  .strip .unk-i { color: var(--syn-unknown); }
+  .strip .txt { flex: 1; min-width: 0; }
+  .strip .txt b { color: var(--fg); font-weight: var(--w-medium); }
+  .strip .sub { display: block; font-size: var(--text-xs); color: var(--muted); }
+  .strip .btn { height: 24px; font-size: var(--text-xs); }
+
+  /* canvas */
+  .gc { position: relative; flex: 1; min-height: 0; overflow: hidden; background-color: var(--panel); background-image: radial-gradient(var(--border-strong) 1px, transparent 1.2px); cursor: grab; touch-action: none; user-select: none; }
+  .gc.drag { cursor: grabbing; }
+  #world { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
+  #edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+  #edges .e path.l { fill: none; stroke: var(--c); stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: butt; }
+  #edges .e path.h { fill: var(--c); stroke: none; }
+  #edges .e.taken { --c: var(--edge-taken); }
+  #edges .e.fallthrough { --c: var(--edge-fallthrough); }
+  #edges .e.always { --c: var(--edge-always); }
+  #edges .e.back { --c: var(--edge-back); }
+  #edges .e.unk { --c: var(--syn-unknown); }
+  #edges .e.unk path.l { stroke-dasharray: 4 3; }
+  #edges.hov .e { opacity: .22; }
+  #edges.hov .e.hot { opacity: 1; }
+  #edges.hov .e.hot path.l { stroke-width: 2.5; }
+
+  /* basic block */
+  .bn { position: absolute; width: max-content; background: var(--panel); border: 1px solid var(--border-strong); border-radius: 4px; font: 400 12px/18px var(--font-mono); font-feature-settings: var(--mono-features); color: var(--syn-text); cursor: default; outline: none; }
+  .bn.entry { border-top: 2px solid var(--accent-fg); }
+  .bn .bh { height: 22px; display: flex; align-items: center; gap: 8px; padding: 0 10px; background: var(--surface); border-bottom: 1px solid var(--border-soft); border-radius: 3px 3px 0 0; color: var(--syn-name); font-weight: var(--w-medium); white-space: nowrap; }
+  .bn .bh .tag { margin-left: auto; padding-left: 12px; font: var(--w-medium) var(--text-micro)/14px var(--font-ui); letter-spacing: .4px; text-transform: uppercase; color: var(--muted); }
+  .bn .gb { padding: 4px 0; }
+  .bn .gl { height: 18px; display: flex; align-items: center; padding: 0 10px; white-space: pre; }
+  .bn .gl .mn { width: 7ch; flex: none; }
+  .bn .gl .cm { color: var(--syn-comment); margin-left: 2ch; }
+  .bn:hover { border-color: var(--muted); }
+  .bn.lk .bh { background: var(--accent-tint); }
+  .bn.sel { border-color: var(--accent-fg); box-shadow: var(--focus-ring); }
+  .bn.sel .bh { background: var(--accent-tint-2); color: var(--fg); }
+  .bn:focus-visible { box-shadow: var(--focus-ring); border-color: var(--accent-fg); }
+  .bn.orphan { border-style: dashed; }
+  .bn.orphan .gb, .bn.orphan .bh { opacity: .7; }
+  /* overview level of detail: boxes only */
+  .bn.lod .gb > * { visibility: hidden; }
+  .bn.lod { background: var(--surface-2); }
+  .bn.lod .bh { background: transparent; border-bottom-color: transparent; }
+  /* unresolved jump marker */
+  .bn.unk { border-color: var(--syn-unknown); }
+  .bn .gl.unk { color: var(--syn-unknown); background: color-mix(in oklab, var(--syn-unknown), transparent 88%); box-shadow: inset 2px 0 0 var(--syn-unknown); }
+  .bn .gl.unk .mn { font-weight: var(--w-medium); }
+  .bn .bh .unkmark { width: 14px; height: 14px; color: var(--syn-unknown); flex: none; }
+  .stub { position: absolute; border: 1px dashed var(--syn-unknown); border-radius: 4px; color: var(--syn-unknown); font: var(--w-medium) 12px/22px var(--font-mono); text-align: center; background: var(--panel); }
+  /* skeleton nodes */
+  .bn.skn .bh { background: var(--surface); }
+  .bn.skn .gl { gap: 10px; }
+
+  /* floating controls */
+  .gctl { position: absolute; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 2px; padding: 3px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; z-index: 5; }
+  .gctl .ibtn { width: 24px; height: 24px; }
+  .gctl .ibtn svg { width: 14px; height: 14px; }
+  .gctl .zoom { min-width: 44px; text-align: center; font-size: var(--text-xs); font-weight: var(--w-medium); color: var(--fg-2); font-variant-numeric: tabular-nums; }
+  .gctl .tsep { height: 14px; margin: 0 2px; }
+  .gctl .lodtag { padding: 0 6px; font-size: var(--text-micro); letter-spacing: .4px; text-transform: uppercase; font-weight: var(--w-medium); color: var(--muted); }
+  .mini { position: absolute; right: 12px; top: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 4px; z-index: 5; overflow: hidden; cursor: pointer; }
+  .mini svg { display: block; }
+  .mini .mn-n { fill: var(--surface-3); }
+  .mini .mn-n.s { fill: var(--accent-fg); }
+  .mini .mn-e { fill: none; stroke: var(--c); stroke-width: 1; opacity: .8; vector-effect: non-scaling-stroke; }
+  .mini .mn-v { fill: var(--accent-tint); stroke: var(--fg); stroke-width: 1; vector-effect: non-scaling-stroke; }
+
+  /* pseudocode panel */
+  .pfoot { flex: none; height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 12px; border-top: 1px solid var(--border-soft); background: var(--surface); font-size: var(--text-xs); color: var(--muted); font-weight: var(--w-medium); white-space: nowrap; }
+  .pfoot b { color: var(--fg-2); font-family: var(--font-mono); font-weight: 400; font-size: 12px; }
+  .pbox { margin: 16px 12px; padding: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); font-size: var(--text-sm); color: var(--fg-2); display: flex; gap: 10px; }
+  .pbox svg { width: 16px; height: 16px; flex: none; color: var(--syn-unknown); margin-top: 1px; }
+  .pbox b { color: var(--fg); font-weight: var(--w-medium); display: block; margin-bottom: 2px; }
+  .pbox .help { display: block; margin-top: 6px; }
+  .skl { padding: 8px 12px; display: grid; gap: 11px; }
+  .skl .sk { height: 8px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="titlebar" id="titlebar"></header>
+  <div class="toolbar" id="toolbar"></div>
+  <div class="band" id="band" title="Overview: code, imports, data, unexplored"></div>
+  <main class="workspace no-bottom">
+    <section class="region left">
+      <div class="phd"><div class="tab active">Functions <span class="count">18</span></div><div class="tab">Names</div><div class="tab">Segments</div></div>
+      <div class="filter" id="fnfilter"></div>
+      <div class="pbody"><table class="list fnlist"><colgroup><col><col style="width:64px"><col style="width:46px"></colgroup>
+        <thead><tr><th>Name</th><th class="r">Address</th><th class="r">Size</th></tr></thead><tbody id="fnrows"></tbody></table></div>
+    </section>
+    <section class="region">
+      <div class="phd">
+        <div class="tab">Listing</div><div class="tab active">Graph</div><div class="tab">Hex</div>
+        <div class="spacer"></div>
+        <div class="legend" aria-label="Edge colours">
+          <span style="--c:var(--edge-taken)"><i></i>taken</span><span style="--c:var(--edge-fallthrough)"><i></i>fall-through</span><span style="--c:var(--edge-always)"><i></i>always</span><span style="--c:var(--edge-back)"><i></i>back edge</span>
+        </div>
+        <div class="crumbs">.text › <b>sub_1280</b></div>
+      </div>
+      <div id="strip"></div>
+      <div class="gc" id="gc" tabindex="-1" aria-label="Control-flow graph of sub_1280">
+        <div id="world"><svg id="edges" aria-hidden="true"></svg></div>
+        <div class="mini" id="mini" title="Minimap"></div>
+        <div class="gctl" id="gctl"></div>
+      </div>
+    </section>
+    <section class="region right">
+      <div class="phd"><div class="tab active">Pseudocode</div><div class="spacer"></div><div class="kuna-meta" id="kmeta"></div><button class="ibtn" title="Kuna options" id="kgear"></button></div>
+      <div class="pbody" id="pseudo"></div>
+      <div class="pfoot" id="pfoot"></div>
+    </section>
+  </main>
+  <footer class="statusbar" id="statusbar"></footer>
+</div>
+<script src="data.js"></script>
+<script src="shell.js"></script>
+<script>
+(() => {
+  const S = Sonda, D = S.D, FN = "sub_1280", f = S.fnByName[FN], CFG = D.cfg;
+  const state = new URLSearchParams(location.search).get("state") || "populated";
+  const h4 = (n) => S.hex(n);
+  const $ = (id) => document.getElementById(id);
+  const nEdges = CFG.edges.length;
+
+  // ─── Chrome ────────────────────────────────────────────────────
+  const statusExtra = { populated: [`${CFG.blocks.length} blocks · ${nEdges} edges`], loading: [], huge: ["Overview: 15 blocks drawn (spec example)"], error: ["1 unresolved indirect jump"] }[state] || [];
+  const analysis = { loading: '<span class="dot busy"></span>Building graph · sub_1280', error: '<span class="dot busy"></span>1 warning · sub_1280' }[state];
+  const kuna = { loading: `<span class="dot busy"></span>${S.esc(D.file.kuna)} · running`, error: `<span class="dot err"></span>${S.esc(D.file.kuna)} · needs complete control flow` }[state];
+  S.mount({ view: "graph", bottom: false, cursor: state === "error" ? 0x12ab : 0x12f4, items: statusExtra, analysis, kuna });
+  $("kgear").innerHTML = S.icon("gear");
+  $("fnfilter").innerHTML = S.icon("search") + '<input placeholder="Filter functions" aria-label="Filter functions"><span class="kbd">Ctrl F</span>';
+  const kindBadge = (k) => k === "import" ? '<span class="badge imp">imp</span> ' : k === "thunk" ? '<span class="badge">thunk</span> ' : "";
+  $("fnrows").innerHTML = S.funcs.map((x) => `<tr class="${x.name === FN ? "sel" : ""}"><td class="n">${kindBadge(x.kind)}<span class="${x.kind === "import" ? "t-imp" : ""}">${S.esc(x.name)}</span></td><td class="r mono meta">${h4(x.addr)}</td><td class="r mono meta">${x.size}</td></tr>`).join("");
+  $("kmeta").innerHTML = state === "loading" ? `<span class="dot busy"></span>Kuna running…` : state === "error" ? `<span class="dot err"></span>failed` : `<span class="dot ok"></span>${S.esc(D.file.kuna)} · ${f.vars.length} vars · 86 ms`;
+
+  const strip = $("strip");
+  const stripHtml = {
+    loading: `<div class="strip" role="status"><span class="dot busy"></span><span class="txt"><b>Building graph for sub_1280…</b><span class="sub">Block boundaries and edges appear when the function is analysed. Taking longer than 15 s? Output shows what is running.</span></span><button class="btn">Cancel <span class="kbd">Esc</span></button></div>`,
+    huge: `<div class="strip" role="status">${S.icon("alert").replace("<svg", '<svg class="warn-i"')}<span class="txt"><b>Function has 5,000+ blocks: graph shows the first 1,000</b><span class="sub"><span class="badge">Behaviour spec</span> Shown here with sub_1280's 15 real blocks at overview detail. Text is hidden below 40% zoom.</span></span><button class="btn">Open listing <span class="kbd">Esc</span></button></div>`,
+    error: `<div class="strip" role="alert">${S.icon("alert").replace("<svg", '<svg class="unk-i"')}<span class="txt"><b>Unresolved indirect jump at 0x12ab</b><span class="sub"><span class="badge warn">Example</span> sub_1280 has no indirect jump; the final <span class="mono">jmp rax</span> stands in for one. Successors are unknown.</span></span><button class="btn">Add targets…</button><button class="btn">Show in listing <span class="kbd">Esc</span></button></div>`,
+  }[state] || "";
+  strip.innerHTML = stripHtml;
+
+  // ─── Layout: layered (Sugiyama-style) ──────────────────────────
+  // blocks [{start}], edges [{from,to,kind}], size {id:{w,h}} -> positions + orthogonal routes
+  function layout(blocks, edges, size) {
+    const ids = blocks.map((b) => b.start);
+    const out = new Map(ids.map((i) => [i, []]));
+    edges.forEach((e, k) => out.get(e.from).push({ ...e, k }));
+    // 1. DFS from the entry (edge order); edges into a node still on the stack are back edges
+    const st = new Map(), post = [], back = new Set();
+    const dfs = (u) => { st.set(u, 1); for (const e of out.get(u)) { const s = st.get(e.to); if (s === 1) back.add(e.k); else if (!s) dfs(e.to); } st.set(u, 2); post.push(u); };
+    dfs(ids[0]); ids.forEach((i) => { if (!st.has(i)) dfs(i); });
+    const topo = post.slice().reverse();
+    const fwd = edges.map((e, k) => ({ ...e, k })).filter((e) => !back.has(e.k));
+    // 2. longest-path layering over the forward edges; unreachable sources sit just above their first successor
+    const layer = new Map(ids.map((i) => [i, 0]));
+    for (const u of topo) for (const e of fwd) if (e.from === u) layer.set(e.to, Math.max(layer.get(e.to), layer.get(u) + 1));
+    const hasIn = new Set(fwd.map((e) => e.to));
+    ids.forEach((i) => { if (i !== ids[0] && !hasIn.has(i)) { const s = fwd.filter((e) => e.from === i).map((e) => layer.get(e.to)); if (s.length) layer.set(i, Math.min(...s) - 1); } });
+    // 3. virtual nodes for edges that span several layers
+    const N = new Map(); // id -> {id, layer, w, h, dummy}
+    ids.forEach((i) => N.set(i, { id: i, layer: layer.get(i), ...size[i], dummy: false }));
+    const segs = [], chains = new Map();
+    let dn = 0;
+    for (const e of fwd) {
+      const l0 = layer.get(e.from), l1 = layer.get(e.to), chain = [e.from];
+      for (let l = l0 + 1; l < l1; l++) { const id = "d" + dn++; N.set(id, { id, layer: l, w: 8, h: 0, dummy: true }); chain.push(id); }
+      chain.push(e.to);
+      chains.set(e.k, chain);
+      for (let j = 0; j + 1 < chain.length; j++) segs.push({ a: chain[j], b: chain[j + 1], k: e.k });
+    }
+    const L = Math.max(...[...N.values()].map((n) => n.layer));
+    const up = new Map(), dn_ = new Map();
+    N.forEach((_, id) => { up.set(id, []); dn_.set(id, []); });
+    segs.forEach((s) => { up.get(s.b).push(s.a); dn_.get(s.a).push(s.b); });
+    // 4. ordering: barycentre sweeps, keep the order with the fewest crossings
+    const rows = Array.from({ length: L + 1 }, () => []);
+    const tIdx = new Map(topo.map((id, i) => [id, i]));
+    [...N.values()].sort((a, b) => (tIdx.get(a.id) ?? 1e9) - (tIdx.get(b.id) ?? 1e9)).forEach((n) => rows[n.layer].push(n.id));
+    const pos = new Map();
+    const reindex = () => rows.forEach((r) => r.forEach((id, i) => pos.set(id, i)));
+    const crossings = () => { let c = 0; for (let l = 0; l < L; l++) { const s = segs.filter((x) => N.get(x.a).layer === l); for (let i = 0; i < s.length; i++) for (let j = i + 1; j < s.length; j++) { const d1 = pos.get(s[i].a) - pos.get(s[j].a), d2 = pos.get(s[i].b) - pos.get(s[j].b); if (d1 * d2 < 0) c++; } } return c; };
+    reindex();
+    let best = rows.map((r) => r.slice()), bestC = crossings();
+    for (let it = 0; it < 24 && bestC > 0; it++) {
+      const down = it % 2 === 0;
+      for (let k = 1; k <= L; k++) {
+        const l = down ? k : L - k, nb = down ? up : dn_;
+        if (down ? l < 1 : l > L - 1) continue;
+        const bary = (id) => { const a = nb.get(id); return a.length ? a.reduce((s, x) => s + pos.get(x), 0) / a.length : pos.get(id); };
+        const m = new Map(rows[l].map((id) => [id, bary(id)]));
+        rows[l].sort((x, y) => m.get(x) - m.get(y) || pos.get(x) - pos.get(y));
+        rows[l].forEach((id, i) => pos.set(id, i));
+      }
+      const c = crossings(); if (c < bestC) { bestC = c; best = rows.map((r) => r.slice()); }
+    }
+    best.forEach((r, l) => { rows[l] = r; });
+    reindex();
+    // 5. x: place each row to follow its neighbours, resolving overlaps by isotonic regression
+    const gapOf = (a, b) => (N.get(a).dummy || N.get(b).dummy ? 18 : 40);
+    const iso = (y) => { const bl = []; for (const v of y) { bl.push({ s: v, n: 1 }); while (bl.length > 1 && bl[bl.length - 2].s / bl[bl.length - 2].n > bl[bl.length - 1].s / bl[bl.length - 1].n) { const b = bl.pop(), a = bl.pop(); bl.push({ s: a.s + b.s, n: a.n + b.n }); } } return bl.flatMap((b) => Array(b.n).fill(b.s / b.n)); };
+    const cx = new Map();
+    const place = (l, target) => {
+      const r = rows[l]; let o = 0; const off = [];
+      r.forEach((id, i) => { off.push(o); o += N.get(id).w + (i + 1 < r.length ? gapOf(id, r[i + 1]) : 0); });
+      const fit = iso(r.map((id, i) => target(id) - N.get(id).w / 2 - off[i]));
+      r.forEach((id, i) => cx.set(id, fit[i] + off[i] + N.get(id).w / 2));
+    };
+    for (let l = 0; l <= L; l++) place(l, () => 0);
+    const avg = (id, nb) => { const a = nb.get(id); return a.length ? a.reduce((s, x) => s + cx.get(x), 0) / a.length : cx.get(id); };
+    for (let it = 0; it < 10; it++) {
+      for (let l = 1; l <= L; l++) place(l, (id) => avg(id, up));
+      for (let l = L - 1; l >= 0; l--) place(l, (id) => avg(id, dn_));
+    }
+    for (let l = 1; l <= L; l++) place(l, (id) => (avg(id, up) + avg(id, dn_)) / 2);
+    const MX = 32;
+    let minX = Infinity; N.forEach((n) => { minX = Math.min(minX, cx.get(n.id) - n.w / 2); });
+    N.forEach((n) => cx.set(n.id, cx.get(n.id) - minX + MX));
+    // 6. back-edge lanes: right of everything in the rows the loop spans
+    const backs = edges.map((e, k) => ({ ...e, k })).filter((e) => back.has(e.k));
+    const lanes = new Map();
+    backs.forEach((e, bi) => {
+      const lT = layer.get(e.to), lS = layer.get(e.from); let m = 0;
+      N.forEach((n) => { if (n.layer >= Math.min(lT, lS) && n.layer <= Math.max(lT, lS)) m = Math.max(m, cx.get(n.id) + n.w / 2); });
+      lanes.set(e.k, m + 18 + 12 * bi);
+    });
+    // 7. ports along the node edges, ordered by where the edge goes
+    const outPort = new Map(), inPort = new Map(); // `${k}:${node}` -> x
+    const rightOf = (id) => cx.get(id);
+    N.forEach((n) => {
+      if (n.dummy) return;
+      const outs = [], ins = [];
+      segs.forEach((s) => { if (s.a === n.id) outs.push({ k: s.k, x: rightOf(s.b) }); if (s.b === n.id) ins.push({ k: s.k, x: rightOf(s.a) }); });
+      backs.forEach((e) => { if (e.from === n.id) outs.push({ k: e.k, x: lanes.get(e.k) }); if (e.to === n.id) ins.push({ k: e.k, x: lanes.get(e.k) }); });
+      const spread = (arr, map) => { arr.sort((p, q) => p.x - q.x || p.k - q.k); arr.forEach((p, i) => map.set(`${p.k}:${n.id}`, cx.get(n.id) - n.w / 2 + n.w * (i + 1) / (arr.length + 1))); };
+      spread(outs, outPort); spread(ins, inPort);
+    });
+    const outX = (k, id) => (N.get(id).dummy ? cx.get(id) : outPort.get(`${k}:${id}`));
+    const inX = (k, id) => (N.get(id).dummy ? cx.get(id) : inPort.get(`${k}:${id}`));
+    // 8. channel tracks between rows (gap g sits under row g; g = -1 is above row 0)
+    const gaps = new Map();
+    const gapList = (g) => { if (!gaps.has(g)) gaps.set(g, []); return gaps.get(g); };
+    segs.forEach((s) => { const xa = outX(s.k, s.a), xb = inX(s.k, s.b); s.xa = xa; s.xb = xb; if (Math.abs(xa - xb) > 0.5) gapList(N.get(s.a).layer).push({ r: s, lo: Math.min(xa, xb), hi: Math.max(xa, xb) }); });
+    const backSegs = backs.map((e) => {
+      const xs = outX(e.k, e.from), xt = inX(e.k, e.to), lane = lanes.get(e.k);
+      const A = { lo: Math.min(xs, lane), hi: Math.max(xs, lane) }, B = { lo: Math.min(xt, lane), hi: Math.max(xt, lane) };
+      gapList(layer.get(e.from)).push(A); gapList(layer.get(e.to) - 1).push(B);
+      return { e, xs, xt, lane, A, B };
+    });
+    const TRACK = 12;
+    gaps.forEach((list) => {
+      list.sort((p, q) => p.lo - q.lo || p.hi - q.hi);
+      const ends = [];
+      list.forEach((it) => { let t = ends.findIndex((x) => x < it.lo - 8); if (t < 0) { t = ends.length; ends.push(0); } ends[t] = it.hi; it.t = t; });
+      list.nt = ends.length;
+    });
+    const gapH = (g) => { const l = gaps.get(g); const nt = l ? l.nt : 0; return g === -1 ? (nt ? nt * TRACK + 24 : 24) : g === L ? (nt ? nt * TRACK + 24 : 24) : Math.max(36, nt * TRACK + 26); };
+    // 9. y
+    const rowH = rows.map((r) => Math.max(...r.map((id) => N.get(id).h)));
+    const top = []; let y = gapH(-1);
+    for (let l = 0; l <= L; l++) { top[l] = y; y += rowH[l] + gapH(l); }
+    const H = y;
+    const gapTop = (g) => (g === -1 ? 0 : top[g] + rowH[g]);
+    const trackY = (g, t) => gapTop(g) + 12 + t * TRACK;
+    // 10. routes
+    const route = new Map();
+    const bottomOf = (id) => top[N.get(id).layer] + N.get(id).h;
+    for (const e of fwd) {
+      const ch = chains.get(e.k), pts = [[outX(e.k, ch[0]), bottomOf(ch[0])]];
+      for (let j = 0; j + 1 < ch.length; j++) {
+        const s = segs.find((x) => x.k === e.k && x.a === ch[j]);
+        if (Math.abs(s.xa - s.xb) > 0.5) { const it = gapList(N.get(s.a).layer).find((q) => q.r === s); const yy = trackY(N.get(s.a).layer, it.t); pts.push([s.xa, yy], [s.xb, yy]); }
+      }
+      pts.push([inX(e.k, ch[ch.length - 1]), top[N.get(ch[ch.length - 1]).layer]]);
+      route.set(e.k, { e, pts, back: false });
+    }
+    for (const b of backSegs) {
+      const yS = trackY(layer.get(b.e.from), b.A.t), yT = trackY(layer.get(b.e.to) - 1, b.B.t);
+      route.set(b.e.k, { e: b.e, back: true, pts: [[b.xs, bottomOf(b.e.from)], [b.xs, yS], [b.lane, yS], [b.lane, yT], [b.xt, yT], [b.xt, top[layer.get(b.e.to)]]] });
+    }
+    let W = 0; N.forEach((n) => { W = Math.max(W, cx.get(n.id) + n.w / 2); }); lanes.forEach((x) => { W = Math.max(W, x); });
+    const nodes = {}; ids.forEach((i) => { const n = N.get(i); nodes[i] = { x: cx.get(i) - n.w / 2, y: top[n.layer], w: n.w, h: n.h, layer: n.layer }; });
+    return { nodes, routes: [...route.values()].sort((a, b) => a.back - b.back), W: W + MX, H: H + 8, back, crossings: bestC, layers: L + 1 };
+  }
+
+  // ─── Block rendering (reuses the listing's instruction markup) ──
+  const insnHtml = new Map(S.listingLines(FN).filter((l) => l.kind === "insn").map((l) => [l.addr, l.html]));
+  const blockLabel = (b) => (b.start === f.addr ? FN : `loc_${h4(b.start)}`);
+  const blockHtml = (b, o = {}) => {
+    const rows = b.insns.map((a) => `<div class="gl">${insnHtml.get(a)}</div>`).join("");
+    return `<div class="bh"><span>${blockLabel(b)}</span>${o.tag ? `<span class="tag">${o.tag}</span>` : ""}</div><div class="gb">${rows}</div>`;
+  };
+
+  // ─── View (pan / zoom) ─────────────────────────────────────────
+  const gc = $("gc"), world = $("world"), edgesSvg = $("edges");
+  let G = null, scale = 1, tx = 0, ty = 0, selected = f.addr + 0x74; // 0x12f4: loop header
+  const MINZ = 0.2, MAXZ = 2;
+  const css = (n) => getComputedStyle(document.documentElement).getPropertyValue(n);
+  function applyView() {
+    world.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`;
+    gc.style.backgroundSize = `${20 * scale}px ${20 * scale}px`;
+    gc.style.backgroundPosition = `${tx}px ${ty}px`;
+    $("zoomlbl").textContent = Math.round(scale * 100) + "%";
+    drawMini();
+  }
+  function zoomAt(ns, px, py) {
+    ns = Math.max(MINZ, Math.min(MAXZ, ns));
+    tx = px - (px - tx) * (ns / scale); ty = py - (py - ty) * (ns / scale); scale = ns; applyView();
+  }
+  function fit(max = 1) {
+    if (!G) return;
+    const r = gc.getBoundingClientRect(), m = 24;
+    scale = Math.max(MINZ, Math.min(max, (r.width - 2 * m) / G.W, (r.height - 2 * m) / G.H));
+    tx = (r.width - G.W * scale) / 2; ty = Math.max(m, (r.height - G.H * scale) / 2); applyView();
+  }
+  // open at a readable 75% from the top of the graph, centred; Fit shows everything
+  function initialView() {
+    const r = gc.getBoundingClientRect(); scale = 0.75;
+    tx = (r.width - G.W * scale) / 2; ty = 16; applyView();
+  }
+  function centerOn(wx, wy) { const r = gc.getBoundingClientRect(); tx = r.width / 2 - wx * scale; ty = r.height / 2 - wy * scale; applyView(); }
+
+  $("gctl").innerHTML = `${state === "huge" ? '<span class="lodtag">Overview</span><div class="tsep"></div>' : ""}<button class="ibtn" id="zout" title="Zoom out (Ctrl −)" aria-label="Zoom out">${S.icon("min")}</button><span class="zoom" id="zoomlbl" aria-live="polite">100%</span><button class="ibtn" id="zin" title="Zoom in (Ctrl +)" aria-label="Zoom in">${S.icon("plus")}</button><div class="tsep"></div><button class="ibtn" id="zfit" title="Fit graph (Ctrl 0)" aria-label="Fit graph">${S.icon("max")}</button>`;
+  $("zout").onclick = () => zoomAt(scale / 1.2, gc.clientWidth / 2, gc.clientHeight / 2);
+  $("zin").onclick = () => zoomAt(scale * 1.2, gc.clientWidth / 2, gc.clientHeight / 2);
+  $("zfit").onclick = () => fit(state === "huge" ? 2 : 1);
+  gc.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const r = gc.getBoundingClientRect();
+    if (e.ctrlKey || e.metaKey) zoomAt(scale * Math.exp(-e.deltaY * 0.002), e.clientX - r.left, e.clientY - r.top);
+    else { tx -= e.deltaX; ty -= e.deltaY; applyView(); }
+  }, { passive: false });
+  addEventListener("keydown", (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.target.tagName === "INPUT") return;
+    if (e.key === "=" || e.key === "+") { e.preventDefault(); $("zin").click(); }
+    else if (e.key === "-") { e.preventDefault(); $("zout").click(); }
+    else if (e.key === "0") { e.preventDefault(); $("zfit").click(); }
+  });
+  let drag = null;
+  gc.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest(".gctl,.mini")) return;
+    drag = { x: e.clientX, y: e.clientY, tx, ty, moved: false, node: e.target.closest(".bn") };
+    gc.setPointerCapture(e.pointerId);
+  });
+  gc.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) > 3) { drag.moved = true; gc.classList.add("drag"); }
+    if (drag.moved) { tx = drag.tx + dx; ty = drag.ty + dy; applyView(); }
+  });
+  gc.addEventListener("pointerup", () => {
+    if (drag && !drag.moved && drag.node && drag.node.dataset.addr) select(+drag.node.dataset.addr);
+    drag = null; gc.classList.remove("drag");
+  });
+
+  // ─── Minimap ───────────────────────────────────────────────────
+  const mini = $("mini");
+  let mm = 1;
+  function buildMini() {
+    mm = Math.min(160 / G.W, 150 / G.H);
+    const w = Math.round(G.W * mm), h = Math.round(G.H * mm);
+    mini.style.width = w + "px"; mini.style.height = h + "px";
+    mini.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 ${G.W} ${G.H}" aria-label="Minimap">${G.routes.map((r) => `<polyline class="mn-e" style="--c:${r.back ? "var(--edge-back)" : `var(--edge-${r.e.kind})`}" points="${r.pts.map((p) => p.join(",")).join(" ")}"/>`).join("")}${Object.entries(G.nodes).map(([id, n]) => `<rect class="mn-n ${+id === selected ? "s" : ""}" data-id="${id}" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="6"/>`).join("")}<rect class="mn-v" id="mview"/></svg>`;
+  }
+  function drawMini() {
+    const v = $("mview"); if (!v || !G) return;
+    v.setAttribute("x", -tx / scale); v.setAttribute("y", -ty / scale); v.setAttribute("width", gc.clientWidth / scale); v.setAttribute("height", gc.clientHeight / scale);
+  }
+  const miniMove = (e) => { const r = mini.getBoundingClientRect(); centerOn((e.clientX - r.left) / mm, (e.clientY - r.top) / mm); };
+  mini.addEventListener("pointerdown", (e) => { mini.setPointerCapture(e.pointerId); mini._d = true; miniMove(e); });
+  mini.addEventListener("pointermove", (e) => { if (mini._d) miniMove(e); });
+  mini.addEventListener("pointerup", () => { mini._d = false; });
+
+  // ─── Selection, hover, linking to pseudocode ───────────────────
+  const Pd = $("pseudo");
+  const blockOf = new Map(); CFG.blocks.forEach((b) => b.insns.forEach((a) => blockOf.set(a, b.start)));
+  const linesOfBlock = (start) => { const b = CFG.blocks.find((x) => x.start === start), s = new Set(b.insns); return f.lines.filter((l) => l.addrs.some((a) => s.has(a))).map((l) => l.line); };
+  function drawPseudo() {
+    S.renderPseudo(Pd, FN, {});
+    const ls = state === "populated" || state === "huge" ? linesOfBlock(selected) : [];
+    ls.forEach((n) => Pd.querySelector(`.ln[data-line="${n}"]`).classList.add("linked"));
+    const b = CFG.blocks.find((x) => x.start === selected);
+    $("pfoot").innerHTML = ls.length ? `<span>Block</span><b>${blockLabel(b)}</b><span>·</span><span>${b.insns.length} insns</span><span>·</span><span>${ls.length} linked line${ls.length === 1 ? "" : "s"} (${ls.join(", ")})</span>` : `<span>Block</span><b>${blockLabel(b)}</b><span>·</span><span>${b.insns.length} insns · no pseudocode line maps here</span>`;
+  }
+  function select(start) {
+    selected = start;
+    world.querySelectorAll(".bn.sel").forEach((n) => n.classList.remove("sel"));
+    world.querySelector(`.bn[data-addr="${start}"]`)?.classList.add("sel");
+    mini.querySelectorAll(".mn-n").forEach((n) => n.classList.toggle("s", +n.dataset.id === start));
+    drawPseudo();
+  }
+  function hover(start) {
+    edgesSvg.classList.toggle("hov", start != null);
+    edgesSvg.querySelectorAll(".e").forEach((e) => e.classList.toggle("hot", start != null && (+e.dataset.from === start || +e.dataset.to === start)));
+  }
+
+  // ─── Render the states ─────────────────────────────────────────
+  function drawEdges(routes, W, H) {
+    edgesSvg.setAttribute("width", W); edgesSvg.setAttribute("height", H);
+    edgesSvg.innerHTML = routes.map((r) => {
+      const p = r.pts, last = p[p.length - 1];
+      const line = p.slice(0, -1).concat([[last[0], last[1] - 1]]);
+      const cls = r.back ? "back" : r.e.kind;
+      return `<g class="e ${r.cls || cls}" data-from="${r.e.from}" data-to="${r.e.to}"><path class="l" d="M${line.map((q) => q.join(" ")).join("L")}"/><path class="h" d="M${last[0] - 4.5} ${last[1] - 7}L${last[0]} ${last[1]}L${last[0] + 4.5} ${last[1] - 7}z"/></g>`;
+    }).join("");
+  }
+  function mountNodes(html) {
+    const nodes = [];
+    CFG.blocks.forEach((b) => { const el = document.createElement("div"); el.innerHTML = html(b); const n = el.firstElementChild; world.appendChild(n); nodes.push([b, n]); });
+    return nodes;
+  }
+  const measure = (nodes) => Object.fromEntries(nodes.map(([b, n]) => [b.start, { w: Math.ceil(n.offsetWidth), h: Math.ceil(n.offsetHeight) }]));
+  const nodeEl = (b, cls, inner, extra = "") => `<div class="bn ${cls}" data-addr="${b.start}" tabindex="0" role="button" aria-label="Block ${blockLabel(b)}, ${b.insns.length} instructions" ${extra}>${inner}</div>`;
+
+  function renderGraph(lod) {
+    const nodes = mountNodes((b) => nodeEl(b, `${b.start === f.addr ? "entry" : ""} ${lod ? "lod" : ""} ${b.insns.length === 1 && b.start === 0x12ba ? "orphan" : ""}`, blockHtml(b, { tag: b.start === 0x12ba ? "unreachable" : "" }), `title="${blockLabel(b)} · 0x${h4(b.start)} · ${b.insns.length} insns"`));
+    G = layout(CFG.blocks, CFG.edges, measure(nodes));
+    nodes.forEach(([b, n]) => { const p = G.nodes[b.start]; n.style.left = p.x + "px"; n.style.top = p.y + "px"; });
+    drawEdges(G.routes, G.W, G.H);
+    nodes.forEach(([b, n]) => {
+      n.addEventListener("mouseenter", () => hover(b.start)); n.addEventListener("mouseleave", () => hover(null));
+      n.addEventListener("focus", () => hover(b.start)); n.addEventListener("blur", () => hover(null));
+      n.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(b.start); } });
+    });
+    select(selected);
+    buildMini();
+    if (lod) fit(2); else initialView();
+    // hovering a pseudocode line tints the blocks it came from
+    Pd.addEventListener("mouseover", (e) => {
+      const l = e.target.closest(".ln"); world.querySelectorAll(".bn.lk").forEach((n) => n.classList.remove("lk"));
+      if (!l) return;
+      const m = f.lines.find((x) => x.line === +l.dataset.line);
+      if (m) new Set(m.addrs.map((a) => blockOf.get(a))).forEach((s) => world.querySelector(`.bn[data-addr="${s}"]`)?.classList.add("lk"));
+    });
+    Pd.addEventListener("mouseleave", () => world.querySelectorAll(".bn.lk").forEach((n) => n.classList.remove("lk")));
+  }
+
+  function renderLoading() {
+    // skeleton blocks: shapes only, no edges until analysis finishes
+    const spec = [[0, 0, 6], [-150, 1, 3], [150, 1, 2], [-150, 2, 4], [150, 2, 5], [0, 3, 2], [0, 4, 3]];
+    const W = 230, GAP = 70;
+    let y = 0; const tops = [];
+    const rowsMax = [0, 1, 2, 3, 4].map((l) => Math.max(...spec.filter((s) => s[1] === l).map((s) => 22 + 8 + s[2] * 18)));
+    rowsMax.forEach((h, l) => { tops[l] = y; y += h + GAP; });
+    const widths = [190, 120, 160, 140, 90, 170];
+    world.insertAdjacentHTML("beforeend", spec.map(([dx, l, n], i) => `<div class="bn skn" style="left:${400 + dx - W / 2}px;top:${tops[l]}px;width:${W}px" aria-hidden="true"><div class="bh"><span class="sk anim" style="width:64px"></span></div><div class="gb">${Array.from({ length: n }, (_, r) => `<div class="gl"><span class="sk anim" style="width:44px"></span><span class="sk anim" style="width:${widths[(i + r) % widths.length] - 40}px"></span></div>`).join("")}</div></div>`).join(""));
+    G = { W: 800, H: y, routes: [], nodes: {} };
+    edgesSvg.setAttribute("width", 0); edgesSvg.setAttribute("height", 0);
+    mini.style.display = "none";
+    fit(1);
+    $("pseudo").innerHTML = `<div class="skl" aria-label="Kuna running">${[0, 1, 1, 2, 1, 2, 2, 1, 1, 0, 1, 2, 2, 1, 1, 0, 2, 1].map((ind, i) => `<span class="sk anim" style="width:${[210, 150, 260, 180, 120, 240, 160][i % 7]}px;margin-left:${ind * 16}px"></span>`).join("")}</div>`;
+    $("pfoot").innerHTML = `<span class="dot busy"></span><span>Kuna decompiling sub_1280…</span>`;
+  }
+
+  function renderError() {
+    // entry block, real instructions up to the call/cmp; the terminator is an example indirect jump
+    const b0 = CFG.blocks[0], ins = b0.insns.slice(0, 9);
+    const rows = ins.map((a) => `<div class="gl">${insnHtml.get(a)}</div>`).join("") + `<div class="gl unk" title="Example: indirect jump through rax, targets unknown"><span class="mn t-flow">jmp</span><span class="op"><span class="t-reg">rax</span></span><span class="cm" style="color:var(--syn-unknown)">; unresolved</span></div>`;
+    const el = document.createElement("div");
+    el.innerHTML = nodeEl(b0, "entry unk", `<div class="bh">${S.icon("alert").replace("<svg", '<svg class="unkmark"')}<span>${FN}</span></div><div class="gb">${rows}</div>`);
+    const n = el.firstElementChild; world.appendChild(n);
+    const w = Math.ceil(n.offsetWidth), h = Math.ceil(n.offsetHeight), X = 60, Y = 40;
+    n.style.left = X + "px"; n.style.top = Y + "px";
+    const sw = 112, sx = X + w / 2 - sw / 2, sy = Y + h + 44;
+    world.insertAdjacentHTML("beforeend", `<div class="stub" style="left:${sx}px;top:${sy}px;width:${sw}px;height:24px" title="Successors unknown">? unknown</div>`);
+    G = { W: w + 2 * X, H: sy + 24 + 40, nodes: { [b0.start]: { x: X, y: Y, w, h } }, routes: [{ e: { from: b0.start, to: -1, kind: "always" }, cls: "unk", pts: [[X + w / 2, Y + h], [X + w / 2, sy]] }] };
+    drawEdges(G.routes, G.W, G.H);
+    mini.style.display = "none";
+    fit(1);
+    $("pseudo").innerHTML = `<div class="pbox" role="alert">${S.icon("alert")}<div><b>Pseudocode unavailable</b>Kuna needs complete control flow and sub_1280 has an unresolved indirect jump at 0x12ab.<span class="help">Add the jump targets in the graph or listing, then press F5.</span></div></div>`;
+    $("pfoot").innerHTML = `<span class="dot err"></span><span>Kuna did not run</span>`;
+  }
+
+  (document.fonts?.ready || Promise.resolve()).then(() => {
+    if (state === "loading") renderLoading();
+    else if (state === "error") renderError();
+    else renderGraph(state === "huge");
+    window.__sonda = { G, state };
+  });
+  addEventListener("resize", () => { if (G) { state === "populated" ? initialView() : fit(state === "huge" ? 2 : 1); } });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,236 @@
+<!doctype html>
+<!--
+  sonda · start screen and opening
+  ?state=empty           (default) no file open
+  ?state=recent-missing  the recent file no longer exists: row dimmed, "Missing — locate…"
+  ?state=kuna-missing    Kuna not on PATH: warning row, disassembly works, F5 needs Kuna
+  ?state=opening         app chrome with the file tab, analysis progress panel. Step totals are real
+                         (sections, functions, xrefs, strings from the sample); the bar position of the running step is illustrative
+  ?state=error           not a supported binary. EXAMPLE input: design/sample/licchk.c (real file, real first bytes)
+  ?theme=light|dark
+  Interactions (real): drop zone highlights on drag-over, recent row hover and keyboard focus.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>sonda · start</title>
+<link rel="stylesheet" href="shell.css">
+<style>
+  .fnlist td.n { color: var(--fg-2); }
+  .fnlist td.n .t-imp { color: var(--syn-import); }
+  .filter .kbd { white-space: nowrap; }
+
+  /* ─── start surface ─── */
+  .start { background: var(--panel); min-height: 0; overflow: auto; display: flex; justify-content: center; align-items: center; padding: 32px 24px; }
+  .start .col { width: 640px; display: flex; flex-direction: column; gap: 28px; }
+  .word { display: flex; align-items: center; gap: 12px; color: var(--fg); }
+  .word svg { width: 32px; height: 32px; flex: none; stroke-width: 1.5; }
+  .word h1 { margin: 0; font-size: var(--text-2xl); font-weight: var(--w-strong); letter-spacing: -0.6px; line-height: 1.1; }
+  .lede { margin: 8px 0 0; font-size: var(--text-lg); color: var(--muted); line-height: 1.4; }
+  .actions { display: flex; gap: 8px; margin-top: 20px; flex-wrap: wrap; }
+  .actions .btn { height: 32px; padding: 0 14px; font-size: var(--text-base); }
+  .actions .btn svg { width: 14px; height: 14px; }
+  .sec h2 { margin: 0 0 8px; font-size: var(--text-lg); font-weight: var(--w-medium); letter-spacing: -0.2px; color: var(--fg); display: flex; align-items: baseline; gap: 8px; }
+  .sec h2 .n { font-size: var(--text-xs); color: var(--meta); font-weight: var(--w-medium); letter-spacing: 0; font-variant-numeric: tabular-nums; }
+
+  .drop { display: flex; align-items: center; gap: 14px; padding: 18px 20px; border: 1px dashed var(--border-strong); border-radius: var(--radius-md); color: var(--muted); font-size: var(--text-base); }
+  .drop svg { width: 24px; height: 24px; color: var(--meta); flex: none; }
+  .drop b { display: block; color: var(--fg-2); font-weight: var(--w-medium); }
+  .drop .help { display: block; margin-top: 2px; }
+  .drop.over { border-color: var(--accent-fg); border-style: solid; background: var(--accent-tint); color: var(--fg-2); }
+  .drop.over svg { color: var(--accent-fg); }
+
+  .recent { border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden; }
+  .rrow { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 52px; padding: 8px 12px; background: transparent; border: 0; text-align: left; cursor: default; }
+  .rrow:hover { background: var(--surface-2); }
+  .rrow:focus-visible { box-shadow: inset 0 0 0 2px var(--accent-fg); }
+  .rrow > svg { width: 18px; height: 18px; color: var(--muted); flex: none; }
+  .rrow .nm { flex: 1; min-width: 0; }
+  .rrow .nm b { display: block; font-size: var(--text-base); font-weight: var(--w-medium); color: var(--fg); }
+  .rrow .nm span { display: block; font: 12px/18px var(--font-mono); font-feature-settings: var(--mono-features); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rrow .mt { text-align: right; font-size: var(--text-xs); color: var(--muted); white-space: nowrap; line-height: 1.5; font-variant-numeric: tabular-nums; }
+  .rrow .mt b { display: block; color: var(--fg-2); font-weight: var(--w-medium); }
+  .rrow.missing .nm b, .rrow.missing > svg { color: var(--muted); }
+  .rrow.missing .nm span { text-decoration: line-through; text-decoration-color: var(--meta); color: var(--meta); }
+  .rrow.missing .mt { display: none; }
+  .rrow .locate { display: none; align-items: center; gap: 6px; flex: none; }
+  .rrow.missing .locate { display: flex; }
+  .rrow .locate .btn { height: 24px; font-size: var(--text-xs); }
+  .rrow .locate .ibtn { width: 24px; height: 24px; }
+  .rrow .locate .ibtn svg { width: 14px; height: 14px; }
+  .rwrap { display: flex; align-items: center; }
+  .rwrap .rrow { flex: 1; min-width: 0; }
+  .rwrap.missing .rrow:hover { background: transparent; }
+  .rwrap .locate { padding-right: 10px; }
+
+  .env { border: 1px solid var(--border); border-radius: var(--radius-md); }
+  .erow { display: flex; align-items: flex-start; gap: 12px; padding: 10px 12px; font-size: var(--text-sm); }
+  .erow + .erow { border-top: 1px solid var(--border-soft); }
+  .erow .ic { width: 16px; height: 16px; flex: none; margin-top: 1px; display: grid; place-items: center; color: var(--muted); }
+  .erow .ic svg { width: 16px; height: 16px; }
+  .erow .ic.warn { color: var(--warn); }
+  .erow .k { width: 148px; flex: none; color: var(--fg); font-weight: var(--w-medium); }
+  .erow .v { flex: 1; min-width: 0; color: var(--fg-2); }
+  .erow .v .mono { font-size: 12px; }
+  .erow .v .help { display: block; margin-top: 2px; }
+  .erow .btn { height: 24px; font-size: var(--text-xs); flex: none; align-self: center; }
+  .erow.warnrow { background: var(--warn-tint); }
+
+  .errbox { border: 1px solid var(--danger); border-radius: var(--radius-md); background: var(--danger-tint); padding: 14px 16px; display: grid; gap: 12px; }
+  .errbox .hd { display: flex; gap: 10px; align-items: flex-start; }
+  .errbox .hd svg { width: 18px; height: 18px; color: var(--danger); flex: none; margin-top: 1px; }
+  .errbox h3 { margin: 0; font-size: var(--text-lg); font-weight: var(--w-medium); color: var(--fg); letter-spacing: -0.2px; }
+  .errbox p { margin: 3px 0 0; font-size: var(--text-sm); color: var(--fg-2); line-height: 1.5; }
+  .errbox .mono { font-size: 12px; }
+  .errbox .row { display: flex; gap: 8px; align-items: center; }
+  .errbox .row .btn { height: 28px; }
+  .errbox .field { gap: 4px; }
+  .errbox .input { background: var(--panel); color: var(--fg-2); }
+  .hexrow { display: flex; gap: 8px; align-items: baseline; font: 12px/18px var(--font-mono); font-feature-settings: var(--mono-features); color: var(--muted); }
+  .hexrow .by { color: var(--fg-2); }
+  .hexrow .as { color: var(--syn-string); }
+
+  /* ─── opening ─── */
+  .prog { width: 560px; margin: auto; display: grid; gap: 20px; }
+  .prog .hd h2 { margin: 0; font-size: var(--text-xl); font-weight: var(--w-medium); letter-spacing: -0.2px; color: var(--fg); }
+  .prog .hd p { margin: 4px 0 0; font-size: var(--text-sm); color: var(--muted); }
+  .steps { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--panel); }
+  .step { display: grid; grid-template-columns: 18px 1fr 148px 78px; align-items: center; gap: 12px; height: 40px; padding: 0 14px; font-size: var(--text-sm); color: var(--fg-2); }
+  .step + .step { border-top: 1px solid var(--border-soft); }
+  .step .ic { display: grid; place-items: center; }
+  .step .ic svg { width: 16px; height: 16px; }
+  .step.done .ic { color: var(--success); }
+  .step .bar { height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; }
+  .step .bar i { display: block; height: 100%; background: var(--muted); }
+  .step.run .bar i { background: var(--accent); }
+  .step.wait { color: var(--muted); }
+  .step .ct { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); font-size: var(--text-xs); white-space: nowrap; }
+  .step.done .ct { color: var(--fg-2); }
+  .step .lbl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .prog .foot { display: flex; align-items: center; gap: 8px; }
+  .prog .foot .help { flex: 1; }
+  .prog .logbox { border: 1px solid var(--border-soft); border-radius: var(--radius-sm); background: var(--surface); padding: 6px 10px; font: 12px/18px var(--font-mono); font-feature-settings: var(--mono-features); color: var(--fg-2); white-space: pre; overflow: hidden; }
+  .prog .logbox .tm { color: var(--meta); }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="titlebar" id="titlebar"></header>
+  <div class="toolbar" id="toolbar"></div>
+  <div class="band" id="band" title="Overview: code, imports, data, unexplored"></div>
+  <main id="main"></main>
+  <footer class="statusbar" id="statusbar"></footer>
+</div>
+<script src="data.js"></script>
+<script src="shell.js"></script>
+<script>
+(() => {
+  const S = Sonda, D = S.D, F = D.file;
+  const state = new URLSearchParams(location.search).get("state") || "empty";
+  const $ = (id) => document.getElementById(id);
+  const KUNA_PATH = "/usr/bin/kuna";
+  const REC_PATH = "~/M0Rf30/sonda/design/sample/licchk.stripped";
+  const kib = (n) => (n / 1024).toFixed(1) + " KiB";
+  const num = (n) => n.toLocaleString("en-US");
+  const nFuncs = S.funcs.length, nImports = S.funcs.filter((x) => x.kind === "import").length;
+
+  // ─── opening: the full app with an analysis progress panel ─────
+  if (state === "opening") {
+    S.mount({ view: "listing", right: false, bottom: false, cursor: F.entry,
+      analysis: '<span class="dot busy"></span>Analysing · step 3 of 5', kuna: '<span class="dot"></span>Kuna waiting for analysis', items: ["Listing usable for finished steps"] });
+    $("main").className = "workspace no-right no-bottom";
+    const kindBadge = (k) => k === "import" ? '<span class="badge imp">imp</span> ' : k === "thunk" ? '<span class="badge">thunk</span> ' : "";
+    $("main").innerHTML = `
+      <section class="region left">
+        <div class="phd"><div class="tab active">Functions <span class="count">${nFuncs}</span></div><div class="tab">Names</div><div class="tab">Segments</div></div>
+        <div class="filter">${S.icon("search")}<input placeholder="Filter functions" aria-label="Filter functions"><span class="kbd">Ctrl F</span></div>
+        <div class="pbody"><table class="list fnlist"><colgroup><col><col style="width:64px"><col style="width:46px"></colgroup>
+          <thead><tr><th>Name</th><th class="r">Address</th><th class="r">Size</th></tr></thead>
+          <tbody>${S.funcs.map((x) => `<tr><td class="n">${kindBadge(x.kind)}<span class="${x.kind === "import" ? "t-imp" : ""}">${S.esc(x.name)}</span></td><td class="r mono meta">${S.hex(x.addr)}</td><td class="r mono meta">${x.size}</td></tr>`).join("")}</tbody></table></div>
+      </section>
+      <section class="region">
+        <div class="phd"><div class="tab">Listing</div><div class="tab active">Analysis</div><div class="tab">Hex</div></div>
+        <div class="pbody" style="display:flex">
+          <div class="prog" role="status" aria-live="polite">
+            <div class="hd"><h2>Analysing ${S.esc(F.name)}</h2><p>${S.esc(F.format)} ${S.esc(F.machine)} ${S.esc(F.type)} · ${num(F.size)} bytes · ${S.esc(REC_PATH)}</p></div>
+            <div class="steps">${[
+              ["done", `Loading ${F.format} sections`, 100, `${D.sections.length} sections`],
+              ["done", "Discovering functions", 100, `${nFuncs} functions`],
+              ["run", "Cross-references", 62, `… / ${D.xrefs.length} xrefs`],
+              ["wait", "Strings", 0, `0 / ${D.strings.length} strings`],
+              ["wait", "Kuna inventory", 0, "waiting"],
+            ].map(([st, l, p, c]) => `<div class="step ${st}"><span class="ic">${st === "done" ? S.icon("check") : st === "run" ? '<span class="dot busy"></span>' : '<span class="dot"></span>'}</span><span class="lbl">${l}</span><span class="bar" role="progressbar" aria-label="${l}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p}"><i style="width:${p}%"></i></span><span class="ct">${c}</span></div>`).join("")}</div>
+            <div class="logbox"><span class="tm">12:04:31</span> opened ${S.esc(F.name)} · ${S.esc(F.format)} ${S.esc(F.machine)} ${S.esc(F.type)} · ${F.size} bytes\n<span class="tm">12:04:31</span> sha256 ${F.sha256.slice(0, 32)}…\n<span class="tm">12:04:31</span> ${nFuncs} functions (${nImports} imports, ${S.funcs.filter((x) => x.kind === "thunk").length} thunk)</div>
+            <div class="foot"><span class="help">The function list is already usable. The listing opens for finished parts while the rest runs.</span><button class="btn">Open listing</button><button class="btn">Cancel <span class="kbd">Esc</span></button></div>
+          </div>
+        </div>
+      </section>`;
+    return;
+  }
+
+  // ─── start surface ─────────────────────────────────────────────
+  const kunaMissing = state === "kuna-missing";
+  S.mount({ files: [], cursor: 0, right: false, bottom: false,
+    analysis: "No file open", kuna: kunaMissing ? '<span class="dot busy"></span>Kuna not found' : `<span class="dot ok"></span>${S.esc(F.kuna)}` });
+  // nothing is loaded: no overview band, no cursor, debugger and view controls disabled
+  $("band").innerHTML = ""; $("band").style.background = "var(--surface)";
+  document.querySelectorAll("#toolbar .ibtn").forEach((b, i) => { const t = b.title; if (!/panel/i.test(t)) { b.disabled = true; b.classList.remove("on", "go", "stop"); } else b.classList.remove("on"); });
+  $("statusbar").innerHTML = `<span class="stat">No file open</span><span class="spacer"></span><span class="stat">${kunaMissing ? '<span class="dot busy"></span>Kuna not found on PATH' : `<span class="dot ok"></span>${S.esc(F.kuna)}`}</span><span class="stat">${state === "error" ? '<span class="dot err"></span>Could not open licchk.c' : ""}</span>`;
+  document.querySelectorAll("#toolbar .searchbox").forEach((s) => (s.style.opacity = ".6"));
+
+  const missing = state === "recent-missing";
+  const errorBox = state === "error" ? `
+    <div class="errbox" role="alert">
+      <div class="hd">${S.icon("alert")}<div><h3>licchk.c is not a supported binary</h3>
+        <p>It does not start with an ELF, PE or Mach-O header and is not a <span class="mono">.sonda</span> project. Its first bytes are plain text, so there is nothing to disassemble as an executable.</p></div></div>
+      <div class="field"><label for="errpath">Path</label><div class="input mono" id="errpath">~/M0Rf30/sonda/design/sample/licchk.c</div></div>
+      <div class="hexrow" aria-label="First 16 bytes"><span>0000</span><span class="by">23 69 6e 63 6c 75 64 65 20 3c 73 74 64 69 6f 2e</span><span class="as">#include &lt;stdio.</span></div>
+      <div class="row"><button class="btn">Open as raw bytes…</button><button class="btn">Choose another file…</button><span class="help" style="margin-left:auto">1,643 bytes</span></div>
+    </div>` : "";
+
+  const kunaRow = kunaMissing
+    ? `<div class="erow warnrow"><span class="ic warn">${S.icon("alert")}</span><span class="k">Kuna decompiler</span><span class="v">Not found on PATH<span class="help">Disassembly, graph and hex work without it. Pseudocode and F5 need Kuna.</span></span><button class="btn">Set path…</button></div>`
+    : `<div class="erow"><span class="ic"><span class="dot ok"></span></span><span class="k">Kuna decompiler</span><span class="v">Found · <span class="mono">${S.esc(F.kuna)}</span> · <span class="mono muted">${KUNA_PATH}</span></span></div>`;
+
+  $("main").className = "start";
+  $("main").innerHTML = `<div class="col">
+    <header>
+      <div class="word">${S.icon("brand")}<h1>sonda</h1></div>
+      <p class="lede">Disassemble, decompile and debug native binaries in one window.</p>
+      <div class="actions">
+        <button class="btn primary" id="openbtn">${S.icon("folder")}Open file… <span class="kbd">Ctrl O</span></button>
+        <button class="btn">${S.icon("cpu")}Attach to process…</button>
+        <button class="btn">${S.icon("term")}Connect to gdbserver…</button>
+      </div>
+    </header>
+    ${errorBox}
+    <section class="sec" aria-label="Open by dropping a file">
+      <div class="drop" id="drop">${S.icon("file")}<div><b>Drop an ELF, PE or Mach-O file, or a .sonda project</b><span class="help">Or press Ctrl O to browse.</span></div></div>
+    </section>
+    <section class="sec" aria-labelledby="rh">
+      <h2 id="rh">Recent <span class="n">1</span></h2>
+      <div class="recent"><div class="rwrap ${missing ? "missing" : ""}">
+        <button class="rrow ${missing ? "missing" : ""}" ${missing ? 'aria-label="licchk.stripped, file is missing"' : ""}>
+          ${S.icon("file")}
+          <span class="nm"><b>${S.esc(F.name)}</b><span title="${REC_PATH}">${REC_PATH}</span></span>
+          <span class="mt"><b>${S.esc(F.format)} ${S.esc(F.machine)}</b>${kib(F.size)} · ${num(F.size)} bytes</span>
+        </button>
+        <span class="locate">${missing ? `<button class="btn">Missing — locate…</button><button class="ibtn" title="Remove from recent" aria-label="Remove from recent">${S.icon("x")}</button>` : ""}</span>
+      </div></div>
+    </section>
+    <section class="sec" aria-labelledby="eh">
+      <h2 id="eh">Environment</h2>
+      <div class="env">
+        ${kunaRow}
+        <div class="erow"><span class="ic"><span class="dot ok"></span></span><span class="k">Debugger backend</span><span class="v">ptrace available</span></div>
+        <div class="erow"><span class="ic">${S.icon("keyb")}</span><span class="k">Shortcuts</span><span class="v">Press <span class="kbd">F1</span> for all shortcuts</span></div>
+      </div>
+    </section>
+  </div>`;
+  const drop = $("drop");
+  ["dragenter", "dragover"].forEach((t) => addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((t) => addEventListener(t, (e) => { e.preventDefault(); if (t === "drop" || e.relatedTarget === null) drop.classList.remove("over"); }));
+})();
+</script>
+</body>
+</html>

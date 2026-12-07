@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>sonda · debugging session</title>
+<!--
+  Debugging session: listing || pseudocode of sub_1380, registers + stack on the right, bottom tabs.
+  States (?state=): stopped (default) | running | exited | attach-error     Theme: ?theme=light
+  Optional ?tab=breakpoints|callstack|map|output to pick the bottom tab (default: breakpoints; output for exited / attach-error).
+
+  Address decision: the listing and pseudocode stay STATIC (file addresses, e.g. 0x1380) so they match the
+  analysis database and other views. Everything that reads live process state (registers, stack, call stack,
+  memory map, status bar) shows RUNTIME addresses (e.g. 0x555555555380). The rebasing is stated where it
+  matters: the status bar carries "base 0x555555554000" and the registers header repeats it. Annotations such as
+  "sub_1380+0x0" and "main+0x29" translate runtime addresses back to the static view (runtime - base).
+  The listing/pseudocode PC marker is at file address 0x1380 (= base + 0x1380).
+  Process id is shown in the status bar from data. The condition `rdi != 0` on breakpoint 1 and the two
+  "changed" registers (rip, rax) are labelled as examples. The canary row is detected from data.debug.stack.
+-->
+<link rel="stylesheet" href="shell.css">
+<style>
+  .workspace { --right-w: 400px; --bottom-h: 262px; }
+  .region.left { grid-column: 1; grid-row: 1 / span 2; }
+  .region.center { grid-column: 2; grid-row: 1; }
+  .region.right { grid-column: 3; grid-row: 1 / span 2; }
+  .region.bottom { grid-column: 2; grid-row: 2; }
+  .region.right .vsplit { grid-template-rows: 3fr 2fr; }
+  .region.right table.list td { height: 20px; }
+  .fnlist td.n { color: var(--fg-2); }
+  .fnlist td.n .t-imp { color: var(--syn-import); }
+  .crumbs { display: flex; align-items: center; gap: 4px; font-size: var(--text-sm); color: var(--muted); padding: 0 8px; }
+  .crumbs b { color: var(--fg); font-weight: var(--w-medium); font-family: var(--font-mono); font-size: 12px; }
+  .kuna-meta { display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--muted); padding: 0 6px; }
+  .hint { align-self: center; font-size: var(--text-xs); color: var(--muted); padding: 0 8px; white-space: nowrap; }
+  .hint .mono { color: var(--fg-2); }
+
+  /* registers + stack */
+  table.list td.rn { color: var(--syn-register); font: 12px var(--font-mono); }
+  table.list td.rv { font: 12px var(--font-mono); color: var(--fg); }
+  table.list td.an { font: 12px var(--font-mono); color: var(--muted); }
+  table.list td.an .t-str { color: var(--syn-string); }
+  tr.changed td.rv, tr.changed td.rn { color: var(--changed); }
+  tr.changed td.rv::after { content: "\25CF"; font-size: 7px; margin-left: 6px; vertical-align: 2px; }
+  .flags { display: flex; gap: 4px; flex-wrap: wrap; padding: 6px 8px 8px; align-items: center; border-top: 1px solid var(--border-soft); }
+  .flags .lb { font: 12px var(--font-mono); color: var(--syn-register); margin-right: 4px; }
+  .flags .lb b { color: var(--fg); font-weight: 400; }
+  .chip { font: 11px/16px var(--font-mono); padding: 0 5px; border-radius: var(--radius-xs); color: var(--meta); background: var(--surface); box-shadow: inset 0 0 0 1px var(--border-soft); }
+  .chip.on { color: var(--fg); background: var(--surface-3); box-shadow: none; }
+  .legend { font-size: var(--text-xs); color: var(--muted); padding: 4px 8px 6px; border-top: 1px solid var(--border-soft); }
+  .legend i { font-style: normal; color: var(--changed); }
+  .grp td { font-size: var(--text-micro); font-weight: var(--w-medium); text-transform: uppercase; letter-spacing: .4px; color: var(--muted); padding-top: 8px; }
+  tr:hover .grp, tr.grp:hover td { background: none; }
+  tr.canary td.an { color: var(--warn); }
+  tr.ret td.an { color: var(--syn-name); }
+
+  /* running overlay */
+  .dim { opacity: .38; pointer-events: none; }
+  .ovl { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; font-size: var(--text-sm); color: var(--fg-2); z-index: 5; }
+  .ovl span { background: var(--surface-2); padding: 6px 12px; border-radius: var(--radius-md); box-shadow: var(--elev-popover); }
+  .ovl .kbd { margin-left: 4px; }
+
+  /* bottom tables */
+  .cb { width: 14px; height: 14px; border-radius: 3px; display: inline-grid; place-items: center; vertical-align: -3px; box-shadow: inset 0 0 0 1.5px var(--border); color: var(--accent-on); }
+  .cb.on { background: var(--accent); box-shadow: none; }
+  .cb svg { width: 11px; height: 11px; }
+  td.cond { font: 12px var(--font-mono); color: var(--fg-2); }
+  .muted-row td { color: var(--meta); }
+  .perm { font: 12px var(--font-mono); }
+  .log { font: 12px/18px var(--font-mono); padding: 6px 10px; color: var(--fg-2); white-space: pre; }
+  .log .w { color: var(--warn); } .log .e { color: var(--danger); } .log .m { color: var(--muted); }
+  .errbox { margin: 10px; padding: 10px 12px; background: var(--danger-tint); border-radius: var(--radius-md); font-size: var(--text-sm); color: var(--fg-2); display: flex; gap: 10px; }
+  .errbox svg { width: 16px; height: 16px; color: var(--danger); flex: none; margin-top: 1px; }
+  .errbox h4 { margin: 0 0 4px; font-size: var(--text-base); font-weight: var(--w-medium); color: var(--fg); }
+  .errbox p { margin: 0 0 6px; }
+  .errbox code, .empty code { font: 12px var(--font-mono); background: var(--surface-3); padding: 0 4px; border-radius: var(--radius-xs); color: var(--fg); }
+  .errbox pre { margin: 4px 0 8px; font: 12px/18px var(--font-mono); background: var(--surface); padding: 6px 8px; border-radius: var(--radius-sm); color: var(--fg-2); white-space: pre-wrap; }
+  .empty .btn { margin-top: 10px; }
+  .empty > div { max-width: 300px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="titlebar" id="titlebar"></header>
+  <div class="toolbar" id="toolbar"></div>
+  <div class="band" id="band" title="Overview: code, imports, data, unexplored"></div>
+  <main class="workspace">
+    <section class="region left">
+      <div class="phd"><div class="tab active">Functions <span class="count">18</span></div><div class="tab">Threads</div><div class="tab">Modules</div></div>
+      <div class="pbody"><table class="list fnlist"><colgroup><col><col style="width:64px"><col style="width:46px"></colgroup>
+        <thead><tr><th>Name</th><th class="r">Address</th><th class="r">Size</th></tr></thead><tbody id="fnrows"></tbody></table></div>
+    </section>
+    <section class="region center" style="background:var(--bg)">
+      <div class="split">
+        <div class="region">
+          <div class="phd"><div class="tab active">Listing</div><div class="tab">Graph</div><div class="tab">Hex</div><div class="spacer"></div><div class="crumbs">.text › <b>sub_1380</b></div></div>
+          <div class="pbody" id="listing"></div>
+        </div>
+        <div class="region">
+          <div class="phd"><div class="tab active">Pseudocode</div><div class="spacer"></div><div class="kuna-meta"><span class="dot ok"></span><span id="kmeta"></span></div></div>
+          <div class="pbody" id="pseudo"></div>
+        </div>
+      </div>
+    </section>
+    <section class="region right" style="background:var(--bg)">
+      <div class="vsplit">
+        <div class="region">
+          <div class="phd"><div class="tab active">Registers</div><div class="tab">FPU</div><div class="spacer"></div><div class="hint" id="reghint"></div></div>
+          <div class="pbody" id="regs"></div>
+        </div>
+        <div class="region">
+          <div class="phd"><div class="tab active">Stack</div><div class="tab">Memory</div><div class="spacer"></div><div class="hint" id="stkhint"></div></div>
+          <div class="pbody" id="stack"></div>
+        </div>
+      </div>
+    </section>
+    <section class="region bottom">
+      <div class="phd" id="bhd"></div>
+      <div class="pbody" id="bbody"></div>
+    </section>
+  </main>
+  <footer class="statusbar" id="statusbar"></footer>
+</div>
+<script src="data.js"></script>
+<script src="shell.js"></script>
+<script>
+  const S = Sonda, DB = S.D.debug, FN = "sub_1380", f = S.fnByName[FN];
+  const q = new URLSearchParams(location.search);
+  const state = q.get("state") || "stopped";   // stopped | running | exited | attach-error
+  const BASE = DB.base, BASEHEX = "0x" + BASE.toString(16);
+  const live = state === "stopped", running = state === "running", gone = state === "exited" || state === "attach-error";
+  const dbg = live ? "stopped" : running ? "running" : undefined;
+
+  const statusItem = {
+    stopped: '<span class="dot pc"></span>Stopped · breakpoint 1 · sub_1380',
+    running: '<span class="dot ok"></span>Running',
+    exited: '<span class="dot"></span>Exited · code 1',
+    "attach-error": '<span class="dot err"></span>Not attached · ptrace denied',
+  }[state];
+  const items = [statusItem, "ptrace", ...(live || running ? [`<span class="mono">pid ${DB.pid}</span>`] : [])];
+  if (live || running) items.push(`<span class="mono">base ${BASEHEX}</span>`);
+  S.mount({ view: "split", debug: dbg, cursor: 0x1380, pc: live ? DB.pc - BASE : undefined, items,
+    analysis: live || running ? undefined : undefined });
+
+  // left: functions (sub_1380 selected)
+  const kindBadge = (k) => k === "import" ? '<span class="badge imp">imp</span> ' : k === "thunk" ? '<span class="badge">thunk</span> ' : "";
+  document.getElementById("fnrows").innerHTML = S.funcs.map((x) => `<tr class="${x.name === FN ? "sel" : ""}"><td class="n">${kindBadge(x.kind)}<span class="${x.kind === "import" ? "t-imp" : ""}">${S.esc(x.name)}</span></td><td class="r mono meta">${S.hex(x.addr)}</td><td class="r mono meta">${x.size}</td></tr>`).join("");
+  document.getElementById("kmeta").textContent = `${S.D.file.kuna} · ${f.vars.length} vars`;
+
+  // center: PC at 0x1380 is before the first mapped pseudo line, so the pseudo PC line is the function's first line (11)
+  const PCLINE = 11;
+  const pcAddr = live ? DB.pc - BASE : undefined;
+  S.renderListing(document.getElementById("listing"), FN, { linked: S.linkedAddrs(FN, PCLINE), cursor: 0x1380, pc: pcAddr, bps: { 0x1380: "on", 0x13a5: "off" } });
+  S.renderPseudo(document.getElementById("pseudo"), FN, { linkedLine: live ? PCLINE : undefined, cursorLine: PCLINE, pcLine: live ? PCLINE : undefined, bpLines: new Set([PCLINE]) });
+
+  // helpers
+  const H = (n) => "0x" + BigInt(n).toString(16);
+  const H16 = (n) => "0x" + BigInt(n).toString(16).padStart(16, "0");
+  const inImg = (v) => v >= BigInt(BASE) && v < BigInt(BASE + 0x5000);
+  const stackStr = { [0x7fffffffe4d5]: DB.args[0], [0x7fffffffe4db]: DB.args[1] };
+  function ann(vs) {
+    const v = BigInt(vs);
+    if (v === 0n) return "";
+    if (inImg(v)) {
+      const off = Number(v - BigInt(BASE)); const fn = S.funcAt(off);
+      if (fn) return `<span class="t-name">${S.esc(S.disp ? S.disp(fn.name) : fn.name)}+0x${(off - fn.addr).toString(16)}</span>`;
+      return `${S.esc(S.secOf(off).name)}+0x${off.toString(16)}`;
+    }
+    const s = stackStr[Number(v)];
+    if (s) return `→ <span class="t-str">"${S.esc(s)}"</span>`;
+    if (v >= 0x7ffff7c00000n && v < 0x7ffff7ffe000n) return "libc / ld.so";
+    if (v >= 0x7fffffffd000n && v < 0x800000000000n) return "[stack]";
+    return "";
+  }
+  const empty = (icon, title, text, btn) => `<div class="empty"><div>${S.icon(icon)}<h4>${title}</h4>${text}${btn || ""}</div></div>`;
+  const kb = (k) => `<span class="kbd">${k}</span>`;
+  const pausedMsg = `<div class="ovl"><span>Running — ${kb("F12")} to pause</span></div>`;
+  const retry = `<button class="btn primary">Retry attach</button>`;
+  const ptraceErr = `<div class="errbox">${S.icon("alert")}<div><h4>ptrace attach denied</h4>
+    <p>The kernel's Yama policy only lets a process trace its own descendants (<code>/proc/sys/kernel/yama/ptrace_scope</code> = 1).</p>
+    <p>Allow tracing for this session, then retry:</p><pre>sudo sysctl kernel.yama.ptrace_scope=0</pre>
+    <p>Or launch the program from sonda instead of attaching to it. Persisting the change is up to you.</p><button class="btn primary">Retry attach</button> <button class="btn">Copy command</button></div></div>`;
+
+  // registers
+  const regsEl = document.getElementById("regs"), stackEl = document.getElementById("stack");
+  const hintR = document.getElementById("reghint"), hintS = document.getElementById("stkhint");
+  const CHANGED = new Set(["rip", "rax"]); // example of a step
+  const FL = [["CF", 0], ["PF", 2], ["AF", 4], ["ZF", 6], ["SF", 7], ["TF", 8], ["IF", 9], ["DF", 10], ["OF", 11]];
+  function drawRegs() {
+    const eflags = parseInt(DB.regs.find((r) => r.name === "eflags").value, 16);
+    const rows = DB.regs.filter((r) => r.name !== "eflags").map((r) => {
+      const isRip = r.name === "rip";
+      return `<tr class="${CHANGED.has(r.name) ? "changed" : ""}"><td class="rn">${r.name}</td><td class="rv">${r.value}</td><td class="an">${isRip ? ann(r.value) : ann(r.value)}</td></tr>`;
+    }).join("");
+    regsEl.innerHTML = `<table class="list"><colgroup><col style="width:52px"><col style="width:152px"><col></colgroup><tbody>${rows}</tbody></table>
+      <div class="flags"><span class="lb">eflags <b>0x${eflags.toString(16)}</b></span>${FL.map(([n, b]) => `<span class="chip ${eflags >> b & 1 ? "on" : ""}">${n}</span>`).join("")}</div>
+      <div class="legend"><i>●</i> changed since last stop (example: after a step, rip and rax)</div>`;
+  }
+  function drawStack() {
+        // canary = first slot that is 8 random-looking bytes ending in 0x00 (not a pointer, not zero)
+    const isCanary = (v) => /^0x(?!0000)[0-9a-f]{14}00$/.test(v) && !/^0x0000/.test(v);
+    const ci = DB.stack.findIndex((s) => isCanary(s.value));
+    const rows = DB.stack.map((s, i) => {
+      const val = s.value;
+      let a = ann(H(s.value)), cls = "";
+      if (i === 0) { a = `return → ${ann(H(s.value))}`; cls = "ret"; }
+      if (i === ci) { a = "stack canary"; cls = "canary"; }
+      return `<tr class="${cls}"><td class="rn" style="color:var(--muted)">rsp+0x${(i * 8).toString(16).padStart(2, "0")}</td><td class="rv">${val}</td><td class="an">${a}</td></tr>`;
+    }).join("");
+    stackEl.innerHTML = `<table class="list"><colgroup><col style="width:84px"><col style="width:152px"><col></colgroup><thead><tr><th>Offset</th><th>Value</th><th>Note</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  hintR.innerHTML = `runtime · <span class="mono">base ${BASEHEX}</span>`;
+  hintS.innerHTML = `<span class="mono">rsp ${DB.regs.find((r) => r.name === "rsp").value}</span>`;
+  if (live) { drawRegs(); drawStack(); }
+  else if (running) { drawRegs(); drawStack(); for (const e of [regsEl, stackEl]) { e.firstElementChild.classList.add("dim"); if (e.querySelector(".flags")) e.querySelectorAll(".flags,.legend").forEach((x) => x.classList.add("dim")); e.insertAdjacentHTML("beforeend", pausedMsg); } hintR.textContent = hintS.textContent = ""; }
+  else {
+    hintR.textContent = hintS.textContent = "";
+    const err = state === "attach-error";
+    const body = err ? empty("alert", "Not attached", "ptrace was denied. See the Output panel for the fix.", retry)
+      : empty("bug", "Process exited", "Registers and stack are unavailable.", `<br><button class="btn primary">Restart ${kb("Ctrl Shift F9")}</button>`);
+    regsEl.innerHTML = body;
+    stackEl.innerHTML = err ? empty("alert", "Not attached", "No stack without a traced process.") : empty("bug", "Process exited", "No stack to show.", `<br><button class="btn primary">Restart ${kb("Ctrl Shift F9")}</button>`);
+    if (err) stackEl.querySelector(".btn")?.remove();
+    else stackEl.querySelector(".btn").className = "btn";
+  }
+
+  // bottom panel
+  const tabs = [["breakpoints", "Breakpoints", 2], ["callstack", "Call stack", live ? 5 : null], ["map", "Memory map", live || running ? DB.maps.length : null], ["output", "Output", null]];
+  let tab = q.get("tab") || (gone ? "output" : "breakpoints");
+  const check = (on) => `<span class="cb ${on ? "on" : ""}" role="checkbox" aria-checked="${on}">${on ? S.icon("check") : ""}</span>`;
+  const fname = (off) => { const fn = S.funcAt(off); return fn ? `${S.disp ? S.disp(fn.name) : fn.name}+0x${(off - fn.addr).toString(16)}` : null; };
+  const panes = {
+    breakpoints() {
+      const hit = live ? 1 : running ? 1 : 1;
+      return `<table class="list"><colgroup><col style="width:34px"><col style="width:34px"><col style="width:150px"><col style="width:150px"><col><col style="width:60px"></colgroup>
+        <thead><tr><th></th><th>#</th><th>Address</th><th>Location</th><th>Condition <span class="badge">example</span></th><th class="r">Hits</th></tr></thead><tbody>
+        <tr class="${live ? "sel" : ""}"><td>${check(true)}</td><td class="mono">1</td><td class="mono">${H16(DB.pc)}</td><td class="mono t-name">sub_1380</td><td class="cond">rdi != 0</td><td class="r mono">${hit}</td></tr>
+        <tr class="muted-row"><td>${check(false)}</td><td class="mono">2</td><td class="mono">${H16(BASE + 0x13a5)}</td><td class="mono">sub_1380+0x25</td><td class="cond"></td><td class="r mono">0</td></tr></tbody></table>`;
+    },
+    callstack() {
+      if (!live) return empty("stack" in {} ? "stack" : "term", running ? "Running" : "No call stack", running ? `Pause with ${kb("F12")} to inspect frames.` : "The process is not alive.");
+      const rows = DB.bt.map((b) => {
+        const pc = BigInt(b.pc); const off = Number(pc - BigInt(BASE));
+        let sym, mod;
+        if (b.lib) { sym = b.sym !== "??" ? b.sym : `${b.lib}+0x${(Number(pc) - (b.lib === "libc.so.6" ? 0x7ffff7c00000 : 0)).toString(16)}`; mod = b.lib; }
+        else { sym = fname(b.n === 0 ? off : off) || "??"; mod = "licchk"; }
+        const own = !b.lib;
+        const fnn = own ? S.funcAt(off) : null;
+        return `<tr class="${b.n === 0 ? "sel" : ""}"><td class="mono">${b.n}</td><td class="mono">${b.pc}</td><td class="mono ${own ? "t-name" : ""}">${S.esc(sym)}</td><td class="mono meta">${mod}</td><td class="r mono meta">${own ? "0x" + off.toString(16) : ""}</td></tr>`;
+      }).join("");
+      return `<table class="list"><colgroup><col style="width:40px"><col style="width:170px"><col><col style="width:140px"><col style="width:100px"></colgroup>
+        <thead><tr><th>#</th><th>Address</th><th>Symbol</th><th>Module</th><th class="r">File addr</th></tr></thead><tbody>${rows}</tbody></table>`;
+    },
+    map() {
+      if (gone) return empty("file", "No memory map", "The process is not alive.");
+      const rows = DB.maps.map((m) => {
+        const cur = BigInt(m.start) <= BigInt(DB.pc) && BigInt(DB.pc) < BigInt(m.end);
+        const anon = !m.file;
+        return `<tr class="${cur ? "sel" : ""}"><td class="mono">${m.start}</td><td class="mono">${m.end}</td><td class="r mono meta">${m.size}</td><td class="perm ${/x/.test(m.perms) ? "t-flow" : ""}">${m.perms}</td><td class="mono ${anon ? "meta" : ""}">${anon ? "(anonymous)" : S.esc(m.file)}</td></tr>`;
+      }).join("");
+      return `<table class="list"><colgroup><col style="width:170px"><col style="width:170px"><col style="width:84px"><col style="width:60px"><col></colgroup>
+        <thead><tr><th>Start</th><th>End</th><th class="r">Size</th><th>Perms</th><th>File</th></tr></thead><tbody>${rows}</tbody></table>`;
+    },
+    output() {
+      const a = DB.args.join(" ");
+      if (state === "attach-error") return `<div class="log"><span class="m">sonda › debugger</span> ptrace(PTRACE_ATTACH) failed: Operation not permitted</div>${ptraceErr}`;
+      const l = [`<span class="m">sonda › debugger</span> starting licchk.stripped ${S.esc(a)}`, `Breakpoint 1 at ${H(BASE + 0x1380)}`];
+      if (state === "exited") l.push(`Breakpoint 1, ${H16(DB.pc)} in ?? ()`, `<span class="m">continue</span>`, `invalid key (-4)`, `<span class="w">[Inferior 1 exited with code 01]</span>`);
+      else if (running) l.push(`Breakpoint 1, ${H16(DB.pc)} in ?? ()`, `<span class="m">continue</span>`);
+      else l.push(`Breakpoint 1, ${H16(DB.pc)} in ?? ()`);
+      return `<div class="log">${l.join("\n")}</div>`;
+    },
+  };
+  function drawBottom() {
+    document.getElementById("bhd").innerHTML = tabs.map(([k, t, c]) => `<div class="tab ${k === tab ? "active" : ""}" data-t="${k}">${t}${c != null ? ` <span class="count">${c}</span>` : ""}</div>`).join("") + `<div class="spacer"></div>` + (tab === "map" || tab === "callstack" ? `<div class="hint">runtime addresses · base <span class="mono">${BASEHEX}</span></div>` : "");
+    document.getElementById("bbody").innerHTML = panes[tab]();
+    if (running && tab !== "output") document.getElementById("bbody").insertAdjacentHTML("beforeend", "");
+  }
+  document.getElementById("bhd").addEventListener("click", (e) => { const t = e.target.closest(".tab"); if (t) { tab = t.dataset.t; drawBottom(); } });
+  drawBottom();
+</script>
+</body>
+</html>

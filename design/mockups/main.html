@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>sonda · listing ‖ pseudocode</title>
+<link rel="stylesheet" href="shell.css">
+<style>
+  .fnlist td.n { color: var(--fg-2); }
+  .fnlist td.n .t-imp { color: var(--syn-import); }
+  .xr td.k { color: var(--muted); }
+  .xr td.grp { font-size: var(--text-micro); font-weight: var(--w-medium); text-transform: uppercase; letter-spacing: .4px; color: var(--muted); padding-top: 8px; }
+  .xr tr:hover td.grp { background: none; }
+  .filter .kbd { white-space: nowrap; }
+  .info { padding: 10px 12px; font-size: var(--text-sm); border-top: 1px solid var(--border-soft); }
+  .info dl { display: grid; grid-template-columns: 88px 1fr; gap: 4px 8px; margin: 0; }
+  .info dt { color: var(--muted); }
+  .info dd { margin: 0; color: var(--fg-2); }
+  .info h5 { margin: 0 0 8px; font-size: var(--text-micro); font-weight: var(--w-medium); text-transform: uppercase; letter-spacing: .4px; color: var(--muted); }
+  .log { font: 12px/18px var(--font-mono); padding: 6px 10px; color: var(--fg-2); white-space: pre; }
+  .log .tm { color: var(--meta); }
+  .log .w { color: var(--warn); }
+  .lua { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 10px; border-top: 1px solid var(--border-soft); font: 12px var(--font-mono); color: var(--muted); flex: none; }
+  .lua .pr { color: var(--accent-fg); }
+  .lua .caret { width: 7px; height: 15px; background: var(--fg-2); display: inline-block; }
+  .crumbs { display: flex; align-items: center; gap: 4px; font-size: var(--text-sm); color: var(--muted); padding: 0 8px; }
+  .crumbs b { color: var(--fg); font-weight: var(--w-medium); font-family: var(--font-mono); font-size: 12px; }
+  .kuna-meta { display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--muted); padding: 0 6px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="titlebar" id="titlebar"></header>
+  <div class="toolbar" id="toolbar"></div>
+  <div class="band" id="band" title="Overview: code, imports, data, unexplored"></div>
+  <main class="workspace">
+    <section class="region left">
+      <div class="phd"><div class="tab active">Functions <span class="count">18</span></div><div class="tab">Names</div><div class="tab">Segments</div></div>
+      <div class="filter" id="fnfilter"></div>
+      <div class="pbody"><table class="list fnlist"><colgroup><col><col style="width:64px"><col style="width:46px"></colgroup>
+        <thead><tr><th>Name</th><th class="r">Address</th><th class="r">Size</th></tr></thead><tbody id="fnrows"></tbody></table></div>
+    </section>
+    <section class="region" style="background:var(--bg)">
+      <div class="split">
+        <div class="region">
+          <div class="phd"><div class="tab active">Listing</div><div class="tab">Graph</div><div class="tab">Hex</div><div class="spacer"></div><div class="crumbs">.text › <b id="crumbfn"></b></div></div>
+          <div class="pbody" id="listing"></div>
+        </div>
+        <div class="region">
+          <div class="phd"><div class="tab active">Pseudocode</div><div class="spacer"></div><div class="kuna-meta"><span class="dot ok"></span><span id="kmeta"></span></div><button class="ibtn" title="Kuna options"></button></div>
+          <div class="pbody" id="pseudo"></div>
+        </div>
+      </div>
+    </section>
+    <section class="region right">
+      <div class="phd"><div class="tab active">Xrefs <span class="count" id="xcount"></span></div><div class="tab">Strings <span class="count">6</span></div><div class="tab">Imports <span class="count">7</span></div><div class="tab">Info</div></div>
+      <div class="pbody">
+        <table class="list xr"><colgroup><col style="width:44px"><col><col style="width:90px"></colgroup><thead><tr><th>Kind</th><th>From</th><th class="r">Address</th></tr></thead><tbody id="xrows"></tbody></table>
+        <div class="info" id="info"></div>
+      </div>
+    </section>
+    <section class="region bottom">
+      <div class="phd"><div class="tab active">Output</div><div class="tab">Lua</div><div class="tab">Breakpoints <span class="count">0</span></div><div class="spacer"></div><button class="ibtn" title="Clear"></button></div>
+      <div class="pbody"><div class="log" id="log"></div></div>
+      <div class="lua"><span class="pr">lua›</span><span>sonda.name(sonda.here())</span><span class="caret"></span></div>
+    </section>
+  </main>
+  <footer class="statusbar" id="statusbar"></footer>
+</div>
+<script src="data.js"></script>
+<script src="shell.js"></script>
+<script>
+  const S = Sonda, FN = "sub_1380", f = S.fnByName[FN];
+  S.mount({ view: "split", cursor: 0x139c, items: ['<span class="badge">Shift+F5</span> linked'] });
+  document.querySelectorAll('.phd .ibtn').forEach((b, i) => b.innerHTML = S.icon(["gear", "x"][i] || "dots"));
+  document.getElementById("fnfilter").innerHTML = S.icon("search") + '<input placeholder="Filter functions" aria-label="Filter functions"><span class="kbd">Ctrl F</span>';
+  // functions list
+  const kindBadge = (k) => k === "import" ? '<span class="badge imp">imp</span> ' : k === "thunk" ? '<span class="badge">thunk</span> ' : "";
+  document.getElementById("fnrows").innerHTML = S.funcs.map((x) => `<tr class="${x.name === FN ? "sel" : ""}"><td class="n">${kindBadge(x.kind)}<span class="${x.kind === "import" ? "t-imp" : ""}">${S.esc(x.name)}</span></td><td class="r mono meta">${S.hex(x.addr)}</td><td class="r mono meta">${x.size}</td></tr>`).join("");
+  document.getElementById("crumbfn").textContent = FN;
+  document.getElementById("kmeta").textContent = `${S.D.file.kuna} · ${f.vars.length} vars · 86 ms`;
+  // xrefs + info
+  const xr = S.xrefsTo(f.addr);
+  document.getElementById("xcount").textContent = xr.length;
+  const calls = S.D.xrefs.filter((x) => x.from >= f.addr && x.from < f.addr + f.size && x.kind === "call");
+  const grp = (t, n) => `<tr><td colspan="3" class="grp">${t} <span class="meta">${n}</span></td></tr>`;
+  document.getElementById("xrows").innerHTML = grp("Callers", xr.length) + xr.map((x) => `<tr class="sel-dim"><td class="k">call</td><td class="mono"><span class="t-name">${S.esc(S.fmtRef(x.from))}</span></td><td class="r mono meta">${S.hex(x.from)}</td></tr>`).join("") +
+    grp("Calls", calls.length) + calls.map((x) => `<tr><td class="k">call</td><td class="mono"><span class="${S.nameFor(x.to).cls}">${S.esc(S.nameFor(x.to).n)}</span></td><td class="r mono meta">${S.hex(x.from)}</td></tr>`).join("");
+  document.getElementById("info").innerHTML = `<h5>Function</h5><dl>
+    <dt>Entry</dt><dd class="mono">0x${S.hex(f.addr)}</dd><dt>Size</dt><dd class="mono">0x${S.hex(f.size)} · ${f.insns.length} insns</dd>
+    <dt>Prototype</dt><dd class="mono" style="font-size:12px">unsigned long (unsigned char *, char *)</dd>
+    <dt>Callers</dt><dd>${xr.length} · <span class="mono t-name">main</span></dd><dt>Calls</dt><dd>3</dd><dt>Kuna</dt><dd>1 directive · <span class="muted">0 rejected</span></dd></dl>`;
+  // code views + linking
+  const L = document.getElementById("listing"), Pd = document.getElementById("pseudo");
+  let curLine = 11;
+  function draw(line, cursor) {
+    const linked = S.linkedAddrs(FN, line);
+    S.renderListing(L, FN, { linked, cursor });
+    S.renderPseudo(Pd, FN, { linkedLine: line, cursorLine: line, hitToken: line === 11 ? "v1" : null });
+  }
+  draw(curLine, 0x139c);
+  Pd.addEventListener("mouseover", (e) => { const l = e.target.closest(".ln"); if (l && l.dataset.line) draw(+l.dataset.line); });
+  L.addEventListener("click", (e) => { const l = e.target.closest(".ln"); if (!l) return; const a = +l.dataset.addr; const n = S.lineForAddr(FN, a); draw(n ?? -1, a); });
+  // output log (what the app would print for this session)
+  const t = (s) => `<span class="tm">${s}</span>`;
+  document.getElementById("log").innerHTML = [
+    `${t("12:04:31")} opened ${S.D.file.name} · ${S.D.file.format} ${S.D.file.machine} ${S.D.file.type} · ${S.D.file.size} bytes`,
+    `${t("12:04:31")} sha256 ${S.D.file.sha256}`,
+    `${t("12:04:31")} analysis: ${S.funcs.length} functions (${S.funcs.filter((x) => x.kind === "import").length} imports, ${S.funcs.filter((x) => x.kind === "thunk").length} thunk), ${S.D.xrefs.length} xrefs, ${S.D.strings.length} strings`,
+    `${t("12:04:31")} <span class="w">stripped binary: 6 functions named sub_*; AI › Suggest names can propose names</span>`,
+    `${t("12:04:33")} kuna: decompiled sub_1380 in 86 ms (${S.D.file.kuna})`,
+  ].join("\n");
+</script>
+</body>
+</html>

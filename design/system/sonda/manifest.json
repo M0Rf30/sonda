@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "od-design-system-project/v1",
+  "id": "sonda",
+  "name": "sonda",
+  "category": "Developer Tools",
+  "description": "Disassembler, decompiler (Kuna) and debugger on gpui-ce. Dark-native and light themes derived from linear-app: achromatic chrome, colour reserved for code roles and debugger state.",
+  "source": {
+    "type": "local",
+    "path": "design/system/sonda"
+  },
+  "files": {
+    "design": "DESIGN.md",
+    "tokens": "tokens.css"
+  },
+  "craft": {
+    "applies": ["color", "typography", "anti-ai-slop", "state-coverage", "accessibility-baseline"],
+    "suggested": [],
+    "exemptions": []
+  }
+}

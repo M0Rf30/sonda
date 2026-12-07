@@ -1,0 +1,15 @@
+[package]
+name = "sonda-core"
+description = "sonda's analysis core: binary loading, function discovery, disassembly, xrefs and strings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+serde_json.workspace = true

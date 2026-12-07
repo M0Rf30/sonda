@@ -1,0 +1,99 @@
+
+Program stopped.
+0x00007ffff7fdf820 in ?? () from /lib64/ld-linux-x86-64.so.2
+Breakpoint 1 at 0x555555555380
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+
+Breakpoint 1, 0x0000555555555380 in ?? ()
+rax            0x7fffffffe4db      140737488348379
+rbx            0x0                 0
+rcx            0x555555557dd8      93824992247256
+rdx            0x7fffffffe008      140737488347144
+rsi            0x7fffffffe4db      140737488348379
+rdi            0x7fffffffe4d5      140737488348373
+rbp            0x7fffffffdf60      0x7fffffffdf60
+rsp            0x7fffffffde68      0x7fffffffde68
+r8             0x7ffff7e19680      140737352144512
+r9             0x7ffff7e1afa0      140737352150944
+r10            0x7fffffffdc10      140737488346128
+r11            0x7ffff7ffca90      140737354123920
+r12            0x7fffffffdfe8      140737488347112
+r13            0x3                 3
+r14            0x7ffff7ffd000      140737354125312
+r15            0x555555557dd8      93824992247256
+rip            0x555555555380      0x555555555380
+eflags         0x246               [ PF ZF IF ]
+cs             0x33                51
+ss             0x2b                43
+ds             0x0                 0
+es             0x0                 0
+fs             0x0                 0
+gs             0x0                 0
+pl3_ssp        <unavailable>
+fs_base        0x7ffff7f90740      140737353680704
+gs_base        0x0                 0
+0x7fffffffde68:	0x00005555555550c9	0x0000000000000000
+0x7fffffffde78:	0x0000000000000000	0x0000000000000000
+0x7fffffffde88:	0x0000000000000000	0x0000000000000000
+0x7fffffffde98:	0x0000000000000000	0x0000000000000000
+0x7fffffffdea8:	0x27c8e7fdc917e000	0x0000000000000000
+0x7fffffffdeb8:	0x00007ffff7c27781	0x00007ffff7fe0ca0
+0x7fffffffdec8:	0x00007fffffffdfe8	0x00000003f7fbe000
+0x7fffffffded8:	0x00005555555550a0	0x00007fffffffdf20
+#0  0x0000555555555380 in ?? ()
+#1  0x00005555555550c9 in ?? ()
+#2  0x00007ffff7c27781 in ?? () from /usr/lib/libc.so.6
+#3  0x00007ffff7c278b9 in __libc_start_main () from /usr/lib/libc.so.6
+#4  0x0000555555555165 in ?? ()
+process 2554423
+Mapped address spaces:
+
+Start Addr         End Addr           Size               Offset             Perms File 
+0x0000555555554000 0x0000555555555000 0x1000             0x0                r--p  /home/gianluca/M0Rf30/sonda/design/sample/licchk.stripped 
+0x0000555555555000 0x0000555555556000 0x1000             0x1000             r-xp  /home/gianluca/M0Rf30/sonda/design/sample/licchk.stripped 
+0x0000555555556000 0x0000555555557000 0x1000             0x2000             r--p  /home/gianluca/M0Rf30/sonda/design/sample/licchk.stripped 
+0x0000555555557000 0x0000555555558000 0x1000             0x2000             r--p  /home/gianluca/M0Rf30/sonda/design/sample/licchk.stripped 
+0x0000555555558000 0x0000555555559000 0x1000             0x3000             rw-p  /home/gianluca/M0Rf30/sonda/design/sample/licchk.stripped 
+0x00007ffff7c00000 0x00007ffff7c24000 0x24000            0x0                r--p  /usr/lib/libc.so.6 
+0x00007ffff7c24000 0x00007ffff7d9f000 0x17b000           0x24000            r-xp  /usr/lib/libc.so.6 
+0x00007ffff7d9f000 0x00007ffff7e15000 0x76000            0x19f000           r--p  /usr/lib/libc.so.6 
+0x00007ffff7e15000 0x00007ffff7e19000 0x4000             0x214000           r--p  /usr/lib/libc.so.6 
+0x00007ffff7e19000 0x00007ffff7e1b000 0x2000             0x218000           rw-p  /usr/lib/libc.so.6 
+0x00007ffff7e1b000 0x00007ffff7e23000 0x8000             0x0                rw-p   
+0x00007ffff7f90000 0x00007ffff7f95000 0x5000             0x0                rw-p   
+0x00007ffff7f95000 0x00007ffff7fb6000 0x21000            0x0                r--p  /etc/ld.so.cache 
+0x00007ffff7fb6000 0x00007ffff7fba000 0x4000             0x0                r--p  [vvar] 
+0x00007ffff7fba000 0x00007ffff7fbc000 0x2000             0x0                r--p  [vvar_vclock] 
+0x00007ffff7fbc000 0x00007ffff7fbe000 0x2000             0x0                r-xp  [vdso] 
+0x00007ffff7fbe000 0x00007ffff7fbf000 0x1000             0x0                r--p  /usr/lib/ld-linux-x86-64.so.2 
+0x00007ffff7fbf000 0x00007ffff7fec000 0x2d000            0x1000             r-xp  /usr/lib/ld-linux-x86-64.so.2 
+0x00007ffff7fec000 0x00007ffff7ffb000 0xf000             0x2e000            r--p  /usr/lib/ld-linux-x86-64.so.2 
+0x00007ffff7ffb000 0x00007ffff7ffd000 0x2000             0x3d000            r--p  /usr/lib/ld-linux-x86-64.so.2 
+0x00007ffff7ffd000 0x00007ffff7ffe000 0x1000             0x3f000            rw-p  /usr/lib/ld-linux-x86-64.so.2 
+0x00007ffff7ffe000 0x00007ffff7fff000 0x1000             0x0                rw-p   
+0x00007ffffffde000 0x00007ffffffff000 0x21000            0x0                rw-p  [stack] 
+0xffffffffff600000 0xffffffffff601000 0x1000             0x0                --xp  [vsyscall] 
+=> 0x555555555380:	push   %rbx
+   0x555555555381:	mov    %rdi,%rbx
+   0x555555555384:	sub    $0x20,%rsp
+   0x555555555388:	mov    %fs:0x28,%rdi
+   0x555555555391:	mov    %rdi,0x18(%rsp)
+   0x555555555396:	mov    %rsi,%rdi
+   0x555555555399:	mov    %rsp,%rsi
+   0x55555555539c:	call   0x555555555280
+   0x5555555553a1:	mov    %eax,%esi
+   0x5555555553a3:	test   %eax,%eax
+   0x5555555553a5:	je     0x5555555553bf
+   0x5555555553a7:	mov    0x18(%rsp),%rax
+   0x5555555553ac:	sub    %fs:0x28,%rax
+   0x5555555553b5:	jne    0x5555555553f7
+   0x5555555553b7:	add    $0x20,%rsp
+   0x5555555553bb:	mov    %esi,%eax
+   0x5555555553bd:	pop    %rbx
+   0x5555555553be:	ret
+   0x5555555553bf:	mov    %rbx,%rdi
+   0x5555555553c2:	call   0x555555555240
+Kill the program being debugged? (y or n) [answered Y; input not from terminal]
+[Inferior 1 (process 2554423) killed]
+CAPTURE-DONE

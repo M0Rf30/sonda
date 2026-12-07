@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>sonda · AI review</title>
+<!--
+  AI / MCP review of suggested names. Query params:
+    ?state=review (default) | empty | disconnected | applying
+    ?view=after (default in review/applying) | before     centre pseudocode before/after the selected renames
+    ?theme=light
+  Suggestions are the real symbol names of the unstripped build (data.js `real`), presented as what a client proposed.
+  "Claude Code" and `<port>` are examples; no timings are shown because none are measured.
+-->
+<link rel="stylesheet" href="shell.css">
+<style>
+  .fnlist td.n { color: var(--fg-2); }
+  .fnlist td.n .t-imp { color: var(--syn-import); }
+  .kuna-meta { display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--muted); padding: 0 6px; }
+  .crumbs { display: flex; align-items: center; gap: 4px; font-size: var(--text-sm); color: var(--muted); padding: 0 8px; }
+  .crumbs b { color: var(--fg); font-weight: var(--w-medium); font-family: var(--font-mono); font-size: 12px; }
+
+  /* before / after segmented control */
+  .seg { display: inline-flex; align-self: center; padding: 2px; gap: 2px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .seg button { all: unset; box-sizing: border-box; height: 20px; padding: 0 10px; font-size: var(--text-xs); font-weight: var(--w-medium); color: var(--muted); border-radius: 3px; cursor: default; display: inline-flex; align-items: center; }
+  .seg button:hover { color: var(--fg-2); }
+  .seg button[aria-pressed="true"] { background: var(--surface-3); color: var(--fg); }
+  .seg button[disabled] { opacity: .5; }
+  .seg button:focus-visible { box-shadow: var(--focus-ring); }
+
+  .strip { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 12px; flex: none; border-bottom: 1px solid var(--border-soft); font-size: var(--text-xs); color: var(--muted); background: var(--panel); }
+  .strip b { color: var(--fg-2); font-weight: var(--w-medium); }
+  .vbefore .t-renamed { box-shadow: none; color: inherit; text-decoration: underline dotted var(--muted); text-underline-offset: 3px; }
+
+  /* right panel */
+  .aip { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+  .mcp { padding: 8px 12px 10px; border-bottom: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 8px; flex: none; }
+  .mcp .line { display: flex; align-items: center; gap: 8px; font-size: var(--text-sm); }
+  .mcp .line .who { color: var(--fg); font-weight: var(--w-medium); }
+  .mcp .line .sp { flex: 1; }
+  .cmd { display: flex; gap: 8px; align-items: flex-start; padding: 6px 6px 6px 8px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .cmd code { flex: 1; font: 12px/18px var(--font-mono); font-feature-settings: var(--mono-features); color: var(--fg-2); white-space: pre-wrap; word-break: break-all; }
+  .cmd.off code { color: var(--meta); }
+  .cmd .btn { height: 22px; padding: 0 8px; font-size: var(--text-xs); }
+  .btn[disabled] { opacity: .5; }
+  .tog { display: flex; gap: 10px; align-items: flex-start; }
+  .tog .tx { flex: 1; font-size: var(--text-sm); }
+  .tog .tx b { color: var(--fg); font-weight: var(--w-medium); }
+  .tog .tx .help { display: block; margin-top: 2px; }
+  .sw { all: unset; box-sizing: border-box; width: 30px; height: 18px; border-radius: 9px; background: var(--surface-3); border: 1px solid var(--border); position: relative; flex: none; margin-top: 1px; }
+  .sw::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); }
+  .sw:focus-visible { box-shadow: var(--focus-ring); }
+  .sw[disabled] { opacity: .5; }
+
+  .sugs { flex: 1; min-height: 0; overflow: auto; }
+  .sugs::-webkit-scrollbar { width: 10px; }
+  .sugs::-webkit-scrollbar-thumb { background: var(--surface-3); border-radius: 5px; border: 2px solid var(--panel); }
+  .ghd { display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 12px; font-size: var(--text-micro); font-weight: var(--w-medium); text-transform: uppercase; letter-spacing: .4px; color: var(--muted); position: sticky; top: 0; background: var(--panel); z-index: 1; border-bottom: 1px solid var(--border-soft); }
+  .ghd .n { color: var(--meta); font-variant-numeric: tabular-nums; }
+  .srow { display: grid; grid-template-columns: 18px 1fr auto; gap: 10px; padding: 5px 12px; border-bottom: 1px solid var(--border-soft); align-items: start; }
+  .srow:hover { background: var(--surface-2); }
+  .srow input[type=checkbox] { margin: 2px 0 0; width: 14px; height: 14px; accent-color: var(--accent); }
+  .srow .l1 { display: flex; align-items: center; gap: 6px; font: 13px/18px var(--font-mono); font-feature-settings: var(--mono-features); white-space: nowrap; }
+  .srow .l1 .old { color: var(--muted); }
+  .srow .l1 .arr { color: var(--meta); }
+  .srow .l1 .nw { color: var(--fg); font-weight: var(--w-medium); }
+  .srow .l1 .nw.proto { font-weight: 400; color: var(--fg-2); white-space: normal; }
+  .srow .l1 .badge { font-family: var(--font-ui); }
+  .srow .ev { font-size: var(--text-sm); color: var(--muted); margin-top: 2px; line-height: 17px; }
+  .srow .ev .mono { font-size: 12px; color: var(--fg-2); }
+  .srow .acts { display: flex; gap: 2px; align-self: center; }
+  .srow.rej .l1 .old, .srow.rej .l1 .nw, .srow.rej .ev { text-decoration: line-through; color: var(--meta); font-weight: 400; }
+  .srow.rej .l1 .arr { color: var(--meta); }
+  .srow.rej .ev, .srow.rej .l1 .badge { opacity: .8; }
+  .srow.rej .ev { color: var(--muted); }
+  .srow.rej:hover { background: none; }
+  .srow .btn.sm { height: 22px; padding: 0 8px; font-size: var(--text-xs); }
+  .srow .warnline { display: flex; gap: 6px; align-items: flex-start; margin-top: 4px; font-size: var(--text-sm); color: var(--fg-2); }
+  .srow .warnline svg { width: 14px; height: 14px; color: var(--warn); flex: none; margin-top: 2px; }
+  .aft { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--border-soft); background: var(--surface); flex: none; flex-wrap: wrap; }
+  .aft .note { flex-basis: 100%; font-size: var(--text-xs); color: var(--muted); display: flex; gap: 6px; align-items: center; }
+  .aft .cnt { font-size: var(--text-xs); color: var(--muted); margin-right: auto; font-variant-numeric: tabular-nums; }
+  .aft .cnt b { color: var(--fg-2); font-weight: var(--w-medium); }
+  .aipempty { padding: 24px 28px; }
+  .aipempty .empty { display: flex; flex-direction: column; align-items: center; gap: 8px; height: auto; padding: 8px 0; }
+  .aipempty p { margin: 0; max-width: 340px; line-height: 1.5; }
+  .aipempty code, .kc { font: 12px/18px var(--font-mono); background: var(--surface); border: 1px solid var(--border); border-radius: 3px; padding: 0 5px; color: var(--fg-2); }
+  .aipempty .how { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; text-align: left; width: 100%; max-width: 380px; font-size: var(--text-sm); }
+  .aipempty .how div { display: flex; gap: 8px; align-items: baseline; }
+  .aipempty .how .k { color: var(--muted); width: 64px; flex: none; white-space: nowrap; }
+  .aipempty .btn { margin-top: 10px; }
+
+  /* applying */
+  .prog { padding: 12px; border-bottom: 1px solid var(--border-soft); }
+  .prog .t { display: flex; align-items: baseline; gap: 8px; font-size: var(--text-sm); color: var(--fg); font-weight: var(--w-medium); }
+  .prog .t span { color: var(--muted); font-weight: 400; margin-left: auto; font-variant-numeric: tabular-nums; }
+  .bar { height: 4px; border-radius: 2px; background: var(--surface-3); margin-top: 8px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--fg-2); border-radius: 2px; }
+  .step { display: grid; grid-template-columns: 16px 1fr auto; gap: 10px; align-items: center; height: 28px; padding: 0 12px; font-size: var(--text-sm); }
+  .step svg { width: 14px; height: 14px; }
+  .step.done svg { color: var(--success); }
+  .step .st { font-size: var(--text-xs); color: var(--muted); }
+  .step.pend { color: var(--muted); }
+  .step.pend .mono { color: var(--muted); }
+  .step .ring { width: 10px; height: 10px; margin: 0 2px; border-radius: 50%; border: 1.5px solid var(--meta); }
+  .step.run .ring { border-color: var(--warn); border-top-color: transparent; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .step.run .ring { animation: none; border-top-color: var(--warn); } }
+  .step .mono { font-size: 12px; color: var(--fg-2); }
+  .step .mono .arr { color: var(--meta); }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="titlebar" id="titlebar"></header>
+  <div class="toolbar" id="toolbar"></div>
+  <div class="band" id="band"></div>
+  <main class="workspace no-bottom" style="--right-w:460px">
+    <section class="region left">
+      <div class="phd"><div class="tab active">Functions <span class="count">18</span></div><div class="tab">Names</div><div class="tab">Segments</div></div>
+      <div class="filter" id="fnfilter"></div>
+      <div class="pbody"><table class="list fnlist"><colgroup><col><col style="width:64px"><col style="width:46px"></colgroup>
+        <thead><tr><th>Name</th><th class="r">Address</th><th class="r">Size</th></tr></thead><tbody id="fnrows"></tbody></table></div>
+    </section>
+    <section class="region">
+      <div class="phd"><div class="tab active">Pseudocode</div><div class="spacer"></div>
+        <div class="seg" role="group" aria-label="Pseudocode version"><button id="sbefore">Before</button><button id="safter">After</button></div>
+        <div class="crumbs">.text › <b id="crumbfn"></b></div>
+        <div class="kuna-meta"><span class="dot ok" id="kdot"></span><span id="kmeta"></span></div></div>
+      <div class="strip" id="strip"></div>
+      <div class="pbody" id="pseudo"></div>
+    </section>
+    <section class="region right">
+      <div class="phd"><div class="tab active"><span id="aihd">AI review</span> <span class="count" id="aicount"></span></div><div class="tab">Xrefs</div><div class="tab">Strings</div><div class="spacer"></div><button class="ibtn" title="MCP settings" id="gearbtn"></button></div>
+      <div class="aip" id="aip"></div>
+    </section>
+  </main>
+  <footer class="statusbar" id="statusbar"></footer>
+</div>
+<script src="data.js"></script>
+<script src="shell.js"></script>
+<script>
+  const S = Sonda, FN = "sub_1380", f = S.fnByName[FN];
+  const q = new URLSearchParams(location.search);
+  const state = q.get("state") || "review";
+  const hasSug = state === "review" || state === "applying";
+  let view = q.get("view") || (hasSug ? "after" : "before");
+  if (!hasSug) view = "before";
+
+  const SUG = [
+    { g: "fn", old: "sub_1240", nw: "checksum", ev: "constant 0x1505 (5381) and ×33 loop: djb2 hash", sel: true },
+    { g: "fn", old: "sub_1280", nw: "parse_key", ev: "strlen == 0x13, splits on '-', strtoul base 16", sel: true },
+    { g: "fn", old: "sub_1380", nw: "verify", ev: "calls parse_key and checksum, returns -4/-5", sel: true },
+    { g: "fn", old: "sub_1400", nw: "decrypt", ev: "XOR 0x5f over dat_2050", sel: false, caution: "Low confidence: also copies 16 bytes before the XOR loop" },
+    { g: "loc", old: "v1", nw: "rc", ev: "result of sub_1280; zero means success", sel: true },
+    { g: "loc", old: "v2", nw: "hash", ev: "result of sub_1240, checked against v3 ^ v5", sel: true },
+    { g: "loc", old: "v4", nw: "result", ev: "returned; set to 0xfffffffc or 0xfffffffb on failure", sel: true },
+    { g: "proto", old: "int sub_1240(unsigned char *a0)", nw: "uint32_t checksum(const char *s)", ev: "32-bit return, argument only read as a C string", sel: false, rejected: true },
+  ];
+  const AFTER = { sub_1240: "checksum", sub_1280: "parse_key", sub_1380: "verify", v1: "rc", v2: "hash", v4: "result" };
+  const selected = SUG.filter((s) => s.sel);
+
+  S.setNames(view === "after" ? AFTER : {});
+  S.mount({
+    view: "pseudo", cursor: 0x139c,
+    items: [`<span class="badge ai">AI</span> ${hasSug ? `${selected.length} of ${SUG.length} selected` : "no suggestions"}`],
+    kuna: state === "applying" ? '<span class="dot busy"></span>Kuna re-decompiling 2 of 3' : null,
+  });
+  document.getElementById("gearbtn").innerHTML = S.icon("gear");
+  document.getElementById("fnfilter").innerHTML = S.icon("search") + '<input placeholder="Filter functions" aria-label="Filter functions"><span class="kbd">Ctrl F</span>';
+  document.getElementById("aicount").textContent = hasSug ? SUG.length : "";
+
+  // ── left list + centre ──
+  const kindBadge = (k) => k === "import" ? '<span class="badge imp">imp</span> ' : k === "thunk" ? '<span class="badge">thunk</span> ' : "";
+  function drawFns() {
+    document.getElementById("fnrows").innerHTML = S.funcs.map((x) => {
+      const ren = view === "after" && AFTER[x.name];
+      return `<tr class="${x.name === FN ? "sel" : ""}"><td class="n">${kindBadge(x.kind)}<span class="${x.kind === "import" ? "t-imp" : ""}">${S.esc(ren ? AFTER[x.name] : x.name)}</span>${ren ? ' <span class="badge ai">AI</span>' : ""}</td><td class="r mono meta">${S.hex(x.addr)}</td><td class="r mono meta">${x.size}</td></tr>`;
+    }).join("");
+  }
+  const Pd = document.getElementById("pseudo");
+  function draw() {
+    S.setNames(view === "after" ? AFTER : {});
+    drawFns();
+    document.getElementById("crumbfn").textContent = S.disp(FN);
+    document.getElementById("kmeta").textContent = `${S.D.file.kuna} · ${f.vars.length} vars`;
+    Pd.className = "pbody" + (view === "before" ? " vbefore" : "");
+    S.renderPseudo(Pd, FN, { cursorLine: 11, renamed: new Set(Object.keys(AFTER)) });
+    const n = Pd.querySelectorAll(".t-renamed").length;
+    const strip = document.getElementById("strip");
+    strip.innerHTML = hasSug
+      ? (view === "after"
+        ? `<b>After</b> · ${n} identifiers changed by ${selected.length} selected renames · outlined in the view`
+        : `<b>Before</b> · ${n} identifiers would change · dotted`)
+      : `<b>${FN}</b> · no pending renames`;
+    document.getElementById("sbefore").setAttribute("aria-pressed", view === "before");
+    document.getElementById("safter").setAttribute("aria-pressed", view === "after");
+    document.querySelectorAll(".statusbar .mono").forEach((e) => { e.textContent = e.textContent.replace(/^(sub_1380|verify)\+/, S.disp(FN) + "+"); });
+  }
+  document.getElementById("sbefore").onclick = () => { view = "before"; draw(); };
+  document.getElementById("safter").onclick = () => { view = "after"; draw(); };
+  if (!hasSug) document.getElementById("safter").disabled = true;
+  draw();
+
+  // ── right panel ──
+  const ck = (c) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
+  const running = state !== "disconnected";
+  const mcpHead = `<div class="mcp">
+    <div class="line"><span class="dot ${running ? "ok" : ""}"></span><span class="who">MCP server ${running ? "running" : "stopped"}</span>
+      <span class="muted">${running ? "· client connected: <b style='color:var(--fg-2);font-weight:510'>Claude Code</b> <span class='badge'>example</span>" : "· no client can reach sonda"}</span></div>
+    <div class="field"><label>Connect a client${running ? " · <span class='mono'>&lt;port&gt;</span> is filled in when the server starts" : ""}</label>
+      <div class="cmd ${running ? "" : "off"}"><code id="cmdtext">claude mcp add --transport http sonda http://127.0.0.1:<span class="t-unk">&lt;port&gt;</span>/mcp</code><button class="btn" ${running ? "" : "disabled"}>Copy</button></div>
+      ${running ? "" : '<span class="help">Start the server to get the connection command.</span>'}</div>
+    <div class="tog"><button class="sw" role="switch" aria-checked="false" aria-label="Debugger tools" ${running ? "" : "disabled"}></button>
+      <div class="tx"><b>Debugger tools: off</b><span class="help">Lets the client set breakpoints, run and step.</span></div></div>
+  </div>`;
+
+  const arr = '<span class="arr">→</span>';
+  function row(s) {
+    const old = S.esc(s.old), nw = S.esc(s.nw), kb = s.g === "fn" ? "fn" : s.g === "loc" ? "local" : "proto";
+    const protoCls = s.g === "proto" ? "proto" : "";
+    const l1 = s.g === "proto"
+      ? `<div style="display:flex;flex-direction:column;gap:0"><span class="l1" style="display:flex"><span class="old" style="white-space:normal">${old}</span><span class="badge">proto</span></span><span class="l1" style="display:block"><span class="arr">→ </span><span class="nw proto">${nw}</span></span></div>`
+      : `<div class="l1"><span class="old">${old}</span>${arr}<span class="nw">${nw}</span><span class="badge">${kb}</span></div>`;
+    const badgeProto = "";
+    const evidence = `<div class="ev">${s.rejected ? "Rejected by you. " : ""}${S.esc(s.ev)}</div>` + (s.caution ? `<div class="warnline">${S.icon("alert")}<span>${S.esc(s.caution)}</span></div>` : "");
+    const acts = s.rejected
+      ? `<button class="btn sm" title="Restore this suggestion">Restore</button>`
+      : `<button class="ibtn" title="Accept and apply this one (Enter)" aria-label="Accept ${old}">${S.icon("check")}</button><button class="ibtn" title="Reject (Delete)" aria-label="Reject ${old}">${S.icon("x")}</button>`;
+    return `<div class="srow ${s.rejected ? "rej" : ""}"><input type="checkbox" ${s.sel ? "checked" : ""} ${s.rejected ? "disabled" : ""} aria-label="Include ${old}"><div>${l1}${badgeProto}${evidence}</div><div class="acts">${acts}</div></div>`;
+  }
+  const grp = (t, n) => `<div class="ghd">${t} <span class="n">${n}</span></div>`;
+  const list = () => `<div class="sugs">
+    ${grp("Function names", SUG.filter((s) => s.g === "fn").length)}${SUG.filter((s) => s.g === "fn").map(row).join("")}
+    ${grp("Locals in " + S.esc(S.disp(FN)), 3)}${SUG.filter((s) => s.g === "loc").map(row).join("")}
+    ${grp("Prototypes", 1)}${SUG.filter((s) => s.g === "proto").map(row).join("")}</div>
+    <div class="aft"><span class="cnt"><b>${selected.length}</b> of ${SUG.length} selected · 1 rejected</span>
+      <button class="btn">Reject all</button><button class="btn primary">Apply ${selected.length} selected <span class="kbd">Ctrl ↵</span></button>
+      <div class="note">${S.icon("refresh").replace("<svg", '<svg width="12" height="12"')}Applied as one undo step; Ctrl Z reverts all of it.</div></div>`;
+
+  const emptyList = `<div class="sugs aipempty"><div class="empty">${S.icon("ai")}<h4>No suggestions yet</h4>
+      <p>A connected client sends names and prototypes here for you to review. Nothing is changed until you apply.</p>
+      <div class="how"><div><span class="k">Prompts</span><span><code>triage</code> · <code>rename_pass</code></span></div>
+        <div><span class="k">Example</span><span><code>/mcp__sonda__rename_pass</code> <span class="muted">in Claude Code</span></span></div></div>
+      <button class="btn primary">Run rename pass</button></div></div>
+    <div class="aft"><span class="cnt">0 selected</span><button class="btn" disabled>Reject all</button><button class="btn" disabled>Apply selected</button>
+      <div class="note">Applied as one undo step; Ctrl Z reverts all of it.</div></div>`;
+
+  const downList = `<div class="sugs aipempty"><div class="empty">${S.icon("alert")}<h4>MCP server stopped</h4>
+      <p>No client can send suggestions while the server is off. Existing names and comments are unaffected.</p>
+      <button class="btn primary">Start server</button></div></div>
+    <div class="aft"><span class="cnt">0 selected</span><button class="btn" disabled>Reject all</button><button class="btn" disabled>Apply selected</button></div>`;
+
+  const stp = (cls, ic, html, st) => `<div class="step ${cls}">${ic}<span class="mono">${html}</span><span class="st">${st}</span></div>`;
+  const doneIc = S.icon("check"), ring = '<span class="ring"></span>';
+  const applying = () => {
+    const names = selected.map((s) => `${S.esc(s.old)} <span class="arr">→</span> ${S.esc(s.nw)}`);
+    const kn = [["sub_1380", "done", "decompiled"], ["sub_1240", "run", "decompiling…"], ["sub_1280", "pend", "queued"]];
+    return `<div class="sugs"><div class="prog"><div class="t">Applying ${selected.length} renames<span>7 of 9 steps</span></div><div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="9" aria-valuenow="7" aria-label="Applying renames"><i style="width:${(7 / 9 * 100).toFixed(1)}%"></i></div></div>
+      ${grp("Renames", `${selected.length} of ${selected.length}`)}${names.map((n) => stp("done", doneIc, n, "applied")).join("")}
+      ${grp("Kuna re-decompiles", "1 of 3")}${kn.map(([n, c, st]) => stp(c, c === "done" ? doneIc : ring, S.esc(S.disp(n)) + ` <span class="arr">·</span> <span class="muted">${n === "sub_1380" ? "callers and locals changed" : "own header changed"}</span>`, st)).join("")}</div>
+    <div class="aft"><span class="cnt">One undo step is recorded when this finishes.</span><button class="btn">Cancel <span class="kbd">Esc</span></button></div>`;
+  };
+  document.getElementById("aip").innerHTML = mcpHead + (state === "empty" ? emptyList : state === "disconnected" ? downList : state === "applying" ? applying() : list());
+  if (state === "applying") document.getElementById("aihd").textContent = "AI review · applying";
+</script>
+</body>
+</html>

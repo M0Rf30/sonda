@@ -1,0 +1,164 @@
+{
+  "binary": "licchk.stripped",
+  "count": 18,
+  "total": 18,
+  "error": null,
+  "functions": [
+    {
+      "name": "_DT_INIT",
+      "address": 4096,
+      "address_hex": "0x1000",
+      "aliases": [],
+      "object_location": null,
+      "size": 27
+    },
+    {
+      "name": "sub_1020",
+      "address": 4128,
+      "address_hex": "0x1020",
+      "aliases": [],
+      "object_location": null,
+      "size": 16
+    },
+    {
+      "name": "__isoc23_strtoul",
+      "address": 4144,
+      "address_hex": "0x1030",
+      "aliases": [
+        "sub_1030"
+      ],
+      "object_location": null,
+      "size": 16
+    },
+    {
+      "name": "puts",
+      "address": 4160,
+      "address_hex": "0x1040",
+      "aliases": [
+        "sub_1040"
+      ],
+      "object_location": null,
+      "size": 16
+    },
+    {
+      "name": "strlen",
+      "address": 4176,
+      "address_hex": "0x1050",
+      "aliases": [
+        "sub_1050"
+      ],
+      "object_location": null,
+      "size": 16
+    },
+    {
+      "name": "__stack_chk_fail",
+      "address": 4192,
+      "address_hex": "0x1060",
+      "aliases": [
+        "sub_1060"
+      ],
+      "object_location": null,
+      "size": 16
+    },
+    {
+      "name": "printf",
+      "address": 4208,
+      "address_hex": "0x1070",
+      "aliases": [
+        "sub_1070"
+      ],
+      "object_location": null,
+      "size": 16
+    },
+    {
+      "name": "fprintf",
+      "address": 4224,
+      "address_hex": "0x1080",
+      "aliases": [
+        "sub_1080"
+      ],
+      "object_location": null,
+      "size": 16
+    },
+    {
+      "name": "main",
+      "address": 4256,
+      "address_hex": "0x10a0",
+      "aliases": [],
+      "object_location": null,
+      "size": 160
+    },
+    {
+      "name": "sub_1140",
+      "address": 4416,
+      "address_hex": "0x1140",
+      "aliases": [],
+      "object_location": null,
+      "size": 48
+    },
+    {
+      "name": "sub_1170",
+      "address": 4464,
+      "address_hex": "0x1170",
+      "aliases": [],
+      "object_location": null,
+      "size": 112
+    },
+    {
+      "name": "_FINI_0",
+      "address": 4576,
+      "address_hex": "0x11e0",
+      "aliases": [],
+      "object_location": null,
+      "size": 80
+    },
+    {
+      "name": "_INIT_0",
+      "address": 4656,
+      "address_hex": "0x1230",
+      "aliases": [],
+      "object_location": null,
+      "size": 16
+    },
+    {
+      "name": "sub_1240",
+      "address": 4672,
+      "address_hex": "0x1240",
+      "aliases": [],
+      "object_location": null,
+      "size": 64
+    },
+    {
+      "name": "sub_1280",
+      "address": 4736,
+      "address_hex": "0x1280",
+      "aliases": [],
+      "object_location": null,
+      "size": 256
+    },
+    {
+      "name": "sub_1380",
+      "address": 4992,
+      "address_hex": "0x1380",
+      "aliases": [],
+      "object_location": null,
+      "size": 128
+    },
+    {
+      "name": "sub_1400",
+      "address": 5120,
+      "address_hex": "0x1400",
+      "aliases": [],
+      "object_location": null,
+      "size": 57
+    },
+    {
+      "name": "_DT_FINI",
+      "address": 5180,
+      "address_hex": "0x143c",
+      "aliases": [],
+      "object_location": null,
+      "size": 13
+    }
+  ]
+}

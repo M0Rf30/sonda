@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>sonda · design</title>
+<link rel="stylesheet" href="shell.css">
+<style>
+  body { overflow: auto; background: var(--bg); }
+  .page { max-width: 1280px; margin: 0 auto; padding: 40px 32px 80px; }
+  header.top { display: flex; align-items: baseline; gap: 16px; margin-bottom: 8px; }
+  header.top h1 { margin: 0; font-size: var(--text-2xl); font-weight: var(--w-strong); color: var(--fg); letter-spacing: -0.6px; display: flex; align-items: center; gap: 10px; }
+  header.top h1 svg { width: 26px; height: 26px; }
+  .lede { color: var(--muted); max-width: 760px; margin: 0 0 32px; }
+  h2 { font-size: var(--text-micro); font-weight: var(--w-medium); text-transform: uppercase; letter-spacing: .5px; color: var(--muted); margin: 40px 0 12px; }
+  .screens { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .screen { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; text-decoration: none; color: inherit; display: flex; flex-direction: column; }
+  .screen:hover { border-color: var(--border-strong); }
+  .screen img { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; object-position: top left; display: block; border-bottom: 1px solid var(--border-soft); background: var(--surface); }
+  .screen .cap { padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+  .screen .cap b { color: var(--fg); font-weight: var(--w-medium); font-size: var(--text-base); }
+  .screen .cap span { color: var(--muted); font-size: var(--text-sm); }
+  .screen .states { padding: 0 12px 10px; display: flex; flex-wrap: wrap; gap: 4px; }
+  .screen .states a { font-size: var(--text-xs); color: var(--fg-2); text-decoration: none; border: 1px solid var(--border); border-radius: 4px; padding: 0 6px; line-height: 18px; }
+  .screen .states a:hover { background: var(--surface-2); }
+  .sw { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+  .chip { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--panel); }
+  .chip i { display: block; height: 40px; }
+  .chip div { padding: 6px 8px; font: 11px/1.4 var(--font-mono); color: var(--fg-2); }
+  .chip div span { color: var(--muted); display: block; }
+  .codebox { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 6px 0; overflow: hidden; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .type { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 16px; display: grid; gap: 10px; }
+  .type div { display: flex; align-items: baseline; gap: 16px; }
+  .type div span:first-child { width: 150px; flex: none; color: var(--muted); font-size: var(--text-xs); }
+  .rules { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; font-size: var(--text-sm); }
+  .rules ul { margin: 0; padding-left: 18px; color: var(--fg-2); }
+  .rules li { margin: 3px 0; }
+  .themes { margin-left: auto; display: flex; gap: 6px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <h1><span id="mark"></span>sonda</h1>
+    <span class="muted">design · OpenDesign package <span class="mono">design/system/sonda</span> (derived from linear-app)</span>
+    <div class="themes"><a class="btn" href="?theme=dark">Dark</a><a class="btn" href="?theme=light">Light</a></div>
+  </header>
+  <p class="lede">Disassembler, decompiler (Kuna) and debugger on gpui-ce. IDA's information architecture in Linear's visual language: achromatic chrome, colour only on the things you act on (names, imports, numbers, strings, types, locals) and on debugger state. Every screen is built from a real binary (<span class="mono">design/sample/licchk</span>), real Kuna output and a real gdb stop.</p>
+
+  <h2>Screens</h2>
+  <div class="screens" id="screens"></div>
+
+  <h2>Code roles</h2>
+  <div class="two">
+    <div class="codebox" id="lst"></div>
+    <div class="codebox" id="pse"></div>
+  </div>
+
+  <h2>Palette</h2>
+  <div class="sw" id="sw"></div>
+
+  <h2>Type</h2>
+  <div class="type">
+    <div><span>Wordmark · Inter 28/590</span><span style="font-size:28px;font-weight:590;color:var(--fg);letter-spacing:-.6px">sonda</span></div>
+    <div><span>Dialog title · Inter 15/510</span><span style="font-size:15px;font-weight:510;color:var(--fg)">Set prototype</span></div>
+    <div><span>UI · Inter 13/400</span><span>Rename the local and save it as a Kuna directive.</span></div>
+    <div><span>Lists · Inter 12/400</span><span style="font-size:12px">sub_1380 · 0x80 · 37 insns</span></div>
+    <div><span>Labels · Inter 11/510</span><span style="font-size:11px;font-weight:510;color:var(--muted)">ADDRESS  SIZE  XREFS</span></div>
+    <div><span>Code · JetBrains Mono 13</span><span class="mono" style="font-size:13px"><span class="t-flow">call</span>    <span class="t-name">sub_1280</span>   <span class="t-cm">; 0O0 1l1</span></span></div>
+  </div>
+
+  <h2>Rules</h2>
+  <div class="rules">
+    <ul>
+      <li>Listing is the source of truth: everything navigates to an address.</li>
+      <li>Names instead of addresses wherever a name exists.</li>
+      <li>Accent = where you are: focus, selection, active tab, current token, one primary button.</li>
+      <li>Amber = program counter, red = breakpoint, orange = changed value.</li>
+    </ul>
+    <ul>
+      <li>Depth by luminance steps; shadows only on popovers and dialogs.</li>
+      <li>Code views never animate. Popovers 160 ms, hover 90 ms.</li>
+      <li>Every list and view has loading, empty, error, populated and edge states.</li>
+      <li>Every action has a key, shown in tooltips, menus and the palette.</li>
+    </ul>
+  </div>
+</div>
+<script src="data.js"></script>
+<script src="shell.js"></script>
+<script>
+  const S = Sonda, th = document.documentElement.dataset.theme;
+  document.getElementById("mark").innerHTML = S.icon("brand");
+  const SCR = [
+    ["start", "Start", "Open, recent, environment, analysis progress", ["empty", "recent-missing", "kuna-missing", "opening", "error"]],
+    ["main", "Listing ‖ pseudocode", "Shift+F5 with Kuna line mappings linked both ways", []],
+    ["graph", "Graph", "Space: layered CFG of the key parser", ["populated", "loading", "huge", "error"]],
+    ["debug", "Debugger", "Real gdb stop at sub_1380; registers, stack, breakpoints", ["stopped", "running", "exited", "attach-error"]],
+    ["palette", "Palette & dialogs", "Ctrl+Shift+P, G, N, Y, X and the context menu", ["palette", "jump", "jump-error", "rename", "rename-conflict", "type", "type-rejected", "xrefs", "menu"]],
+    ["ai", "AI review", "MCP-suggested names waiting for review", ["review", "empty", "disconnected", "applying"]],
+  ];
+  document.getElementById("screens").innerHTML = SCR.map(([id, t, d, st]) => {
+    const img = `../shots/${id}-${th}.png`;
+    return `<div class="screen"><a href="${id}.html?theme=${th}" style="text-decoration:none;color:inherit"><img src="${img}" alt="${t} screen"><div class="cap"><b>${t}</b><span>${d}</span></div></a>
+      <div class="states">${st.map((s) => `<a href="${id}.html?state=${s}&theme=${th}">${s}</a>`).join("")}</div></div>`;
+  }).join("");
+  S.renderListing(document.getElementById("lst"), "sub_1380", { linked: S.linkedAddrs("sub_1380", 11), cursor: 0x139c });
+  document.querySelector("#lst .code").style.maxHeight = "360px";
+  S.renderPseudo(document.getElementById("pse"), "sub_1380", { linkedLine: 11, hitToken: "v1" });
+  const roles = ["bg", "panel", "surface", "surface-2", "fg", "fg-2", "muted", "meta", "accent", "accent-fg", "success", "warn", "danger", "pc", "bp", "changed",
+    "syn-register", "syn-name", "syn-import", "syn-number", "syn-string", "syn-type", "syn-local", "syn-unknown"];
+  const cs = getComputedStyle(document.documentElement);
+  document.getElementById("sw").innerHTML = roles.map((r) => `<div class="chip"><i style="background:var(--${r})"></i><div>--${r}<span>${cs.getPropertyValue("--" + r).trim()}</span></div></div>`).join("");
+  document.querySelector(".mock-nav")?.remove();
+</script>
+</body>
+</html>
