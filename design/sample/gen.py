@@ -2,7 +2,8 @@
 """Build mockups/data.js from the real licchk sample: objdump, kuna, nm, strings, gdb.
 
 `gen.py --build-arm64` instead (re)builds the AArch64 samples, licchk.arm64 and
-licchk.arm64.stripped, from licchk.c with the flags of the x86 sample (-O2 -fno-inline -fPIE).
+licchk.arm64.stripped, from licchk.c with the flags of the x86 sample (-O2 -fno-inline -fPIE),
+without a stack protector (spelled out, since cross compilers disagree on the default).
 """
 import hashlib, json, os, re, subprocess, sys
 
@@ -17,7 +18,7 @@ def sh(*cmd):
 
 
 def build_arm64():
-    sh("aarch64-linux-gnu-gcc", "-O2", "-fno-inline", "-fPIE", "-pie", "-o", "licchk.arm64", "licchk.c")
+    sh("aarch64-linux-gnu-gcc", "-O2", "-fno-inline", "-fPIE", "-fno-stack-protector", "-pie", "-o", "licchk.arm64", "licchk.c")
     sh("aarch64-linux-gnu-strip", "-o", "licchk.arm64.stripped", "licchk.arm64")
 
 

@@ -20,8 +20,12 @@ fn named(an: &Analysis) -> std::collections::BTreeMap<u64, String> {
     names
 }
 
+/// The sample's flags. It was built without a stack protector, so say so: distro cross compilers
+/// disagree on the default (Arch's leaves it off, Ubuntu's turns it on).
 fn opts(func: &str) -> CompileOpts {
-    CompileOpts::for_arch_func(Arch::Aarch64, func)
+    let mut opts = CompileOpts::for_arch_func(Arch::Aarch64, func);
+    opts.flags.push("-fno-stack-protector".into());
+    opts
 }
 
 fn function_source(name: &str) -> String {
