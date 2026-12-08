@@ -51,26 +51,25 @@ permissions:
 
 jobs:
   # A tag can point at any commit, including one that never passed a check, so gate here.
+  #
+  # Arch Linux, not Ubuntu: the match tests compile C and expect the exact code of the samples in
+  # design/sample, which gen.py builds with Arch's gcc and aarch64-linux-gnu-gcc. Ubuntu's older
+  # compilers allocate registers differently and default to C17 (`strtoul` instead of
+  # `__isoc23_strtoul`), so those tests can only pass with the samples' toolchain.
   test:
     name: Build, test, lint
     runs-on: ubuntu-24.04
+    container: archlinux:latest
     timeout-minutes: 90
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
-
       - name: Install system dependencies
         run: |
-          sudo apt-get update
-          # The match tests compile C for AArch64 with the cross compiler.
-          # shellcheck disable=SC2086
-          sudo apt-get install -y $APT_DEPS gcc-aarch64-linux-gnu
+          pacman -Syu --noconfirm --needed base-devel git rust cmake clang pkgconf jq \
+            aarch64-linux-gnu-gcc libxkbcommon libxkbcommon-x11 wayland libx11 libxcb fontconfig mesa
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - uses: actions/checkout@v7
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
