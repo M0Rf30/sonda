@@ -10,6 +10,9 @@
 //! [`Session`] is single-threaded: `ptrace` only works from the thread that
 //! forked the tracee, so it is `!Send`. [`Debugger`] owns a dedicated tracer
 //! thread running a `Session` and can be used from any thread.
+//!
+//! The crate is empty on other host architectures.
+#![cfg(target_arch = "x86_64")]
 
 mod debugger;
 mod error;

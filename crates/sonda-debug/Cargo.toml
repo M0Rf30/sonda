@@ -6,7 +6,8 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[dependencies]
+# Empty on other architectures (see lib.rs).
+[target.'cfg(target_arch = "x86_64")'.dependencies]
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 nix = { version = "0.32", default-features = false, features = ["ptrace", "signal", "process", "personality", "poll", "fs"] }
 thiserror = "2.0.21"

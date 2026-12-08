@@ -15,7 +15,9 @@ one window. Listing and pseudocode are linked line by line.
 - Graph view, hex view, cross references and a command palette (`Ctrl P`).
 - Run a function in the emulator without running the program; patch instructions with the
   assembler and save the patched file.
-- A debugger: breakpoints, stepping, registers and memory.
+- A debugger: breakpoints, stepping, registers and memory. Native debugging needs an x86-64
+  machine for now; on aarch64 machines, and for binaries of the other architecture, the emulator
+  debugs one function at a time (Ctrl+Shift+E).
 - Matching decompilation: compile a C candidate and diff it against the original function
   (needs a C compiler on the machine).
 

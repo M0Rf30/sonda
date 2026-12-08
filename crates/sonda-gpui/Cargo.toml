@@ -17,7 +17,6 @@ sonda-emu = { path = "../sonda-emu" }
 sonda-asm = { path = "../sonda-asm" }
 sonda-symbols = { path = "../sonda-symbols" }
 sonda-match = { path = "../sonda-match" }
-sonda-debug = { path = "../sonda-debug" }
 gpui.workspace = true
 gpui_platform.workspace = true
 serde.workspace = true
@@ -25,3 +24,7 @@ serde_json.workspace = true
 log.workspace = true
 tracing-subscriber.workspace = true
 git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
+
+# The native debugger drives x86-64 registers and breakpoints; other hosts debug in the emulator.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+sonda-debug = { path = "../sonda-debug" }

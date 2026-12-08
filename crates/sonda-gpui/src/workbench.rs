@@ -9,7 +9,7 @@ use gpui::{
     Rgba, SharedString, StatefulInteractiveElement, Styled, StyledText, Window, actions, div, px,
     ScrollStrategy, UniformListScrollHandle, uniform_list,
 };
-use sonda_core::{Analysis, Arch, Binary, EdgeKind, Function, FunctionKind};
+use sonda_core::{Analysis, Binary, EdgeKind, Function, FunctionKind};
 
 use sonda_decomp::{Decompiled, Kuna, Pseudocode};
 use sonda_symbols::{SymbolSource, Symbols};
@@ -188,6 +188,7 @@ fn run_match(path: &std::path::Path, addr: u64, name: &str, source: &std::path::
 }
 
 /// Splits program arguments on spaces; double quotes group words.
+#[cfg(target_arch = "x86_64")]
 fn split_words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -362,6 +363,8 @@ const LIVE_MAX: u64 = 1 << 20;
 /// What runs the code under the Debug tab: the real process, or the emulator.
 #[derive(Clone)]
 enum Backend {
+    /// x86-64 hosts only: the native debugger has no other architecture yet.
+    #[cfg(target_arch = "x86_64")]
     Native(std::sync::Arc<sonda_debug::Debugger>),
     /// Emulating one function from its entry; `func` is where it started.
     Emu { session: std::sync::Arc<sonda_emu::EmuSession>, func: u64 },
@@ -370,6 +373,7 @@ enum Backend {
 impl Backend {
     fn label(&self) -> String {
         match self {
+            #[cfg(target_arch = "x86_64")]
             Backend::Native(d) => format!("pid {}", d.pid()),
             Backend::Emu { func, .. } => format!("emulating from {func:x}"),
         }
@@ -377,6 +381,7 @@ impl Backend {
 
     fn add_breakpoint(&self, addr: u64) -> Result<(), String> {
         match self {
+            #[cfg(target_arch = "x86_64")]
             Backend::Native(d) => d.add_breakpoint(addr).map_err(|e| e.to_string()),
             Backend::Emu { session, .. } => session.add_breakpoint(addr).map(|_| ()).map_err(|e| e.to_string()),
         }
@@ -384,6 +389,7 @@ impl Backend {
 
     fn remove_breakpoint(&self, addr: u64) -> Result<(), String> {
         match self {
+            #[cfg(target_arch = "x86_64")]
             Backend::Native(d) => d.remove_breakpoint(addr).map(|_| ()).map_err(|e| e.to_string()),
             Backend::Emu { session, .. } => session.remove_breakpoint(addr).map(|_| ()).map_err(|e| e.to_string()),
         }
@@ -391,6 +397,7 @@ impl Backend {
 
     fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
         match self {
+            #[cfg(target_arch = "x86_64")]
             Backend::Native(d) => d.read_mem(addr, len).map_err(|e| e.to_string()),
             Backend::Emu { session, .. } => session.read(addr, len).map_err(|e| e.to_string()),
         }
@@ -398,12 +405,14 @@ impl Backend {
 
     fn write(&self, addr: u64, bytes: &[u8]) -> Result<(), String> {
         match self {
+            #[cfg(target_arch = "x86_64")]
             Backend::Native(d) => d.write_mem(addr, bytes).map_err(|e| e.to_string()),
             Backend::Emu { session, .. } => session.write(addr, bytes.to_vec()).map_err(|e| e.to_string()),
         }
     }
 
     fn stop(&self) {
+        #[cfg(target_arch = "x86_64")]
         if let Backend::Native(d) = self {
             d.interrupt().ok();
             d.kill().ok();
@@ -424,6 +433,7 @@ struct Stop {
     replace_output: bool,
 }
 
+#[cfg(target_arch = "x86_64")]
 fn describe(ev: &sonda_debug::Event) -> (String, bool) {
     use sonda_debug::Event;
     match ev {
@@ -460,6 +470,7 @@ fn parse_value(text: &str) -> Result<u64, String> {
 /// Runs one control command on either backend and collects the stop state.
 fn debug_step(backend: &Backend, cmd: DebugCmd) -> Result<Stop, String> {
     match backend {
+        #[cfg(target_arch = "x86_64")]
         Backend::Native(d) => native_step(d, cmd),
         Backend::Emu { session, .. } => emu_step(session, cmd),
     }
@@ -497,6 +508,7 @@ fn emu_step(s: &sonda_emu::EmuSession, cmd: DebugCmd) -> Result<Stop, String> {
     })
 }
 
+#[cfg(target_arch = "x86_64")]
 fn native_step(dbg: &sonda_debug::Debugger, cmd: DebugCmd) -> Result<Stop, String> {
     let ev = match cmd {
         DebugCmd::Cont => dbg.cont(),
@@ -1134,9 +1146,16 @@ impl Workbench {
         }
     }
 
+    #[cfg(not(target_arch = "x86_64"))]
     fn debug_start(&mut self, cx: &mut Context<Self>) {
-        let host = if cfg!(target_arch = "aarch64") { Arch::Aarch64 } else { Arch::X86_64 };
-        if self.bin.arch != host {
+        self.debug_error =
+            Some("native debugging needs an x86-64 machine for now; Ctrl Shift E debugs in the emulator".to_owned());
+        cx.notify();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn debug_start(&mut self, cx: &mut Context<Self>) {
+        if self.bin.arch != sonda_core::Arch::X86_64 {
             self.debug_error =
                 Some(format!("{} binaries can't run on this machine; Ctrl Shift E debugs them in the emulator", self.bin.machine));
             cx.notify();
@@ -1323,6 +1342,7 @@ impl Workbench {
         let value = parse_value(text)?;
         let d = self.debug.as_mut().filter(|d| !d.exited && !d.busy).ok_or("the program isn't stopped")?;
         match &d.dbg {
+            #[cfg(target_arch = "x86_64")]
             Backend::Native(n) => n.set_reg(reg, value).map_err(|e| e.to_string())?,
             Backend::Emu { session, .. } => session.set_reg(reg, value).map_err(|e| e.to_string())?,
         }
@@ -2814,6 +2834,7 @@ mod tests {
         assert!(parse_value("zz").is_err());
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn split_words_groups_quotes() {
         use super::split_words;

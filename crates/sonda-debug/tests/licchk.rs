@@ -1,3 +1,5 @@
+#![cfg(target_arch = "x86_64")]
+
 use std::path::PathBuf;
 
 use sonda_debug::{Debugger, Event};
