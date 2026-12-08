@@ -59,7 +59,11 @@ jobs:
   test:
     name: Build, test, lint
     runs-on: ubuntu-24.04
-    container: archlinux:latest
+    container:
+      image: archlinux:latest
+      # The debugger tests ptrace their debuggee and disable ASLR with personality(2), which
+      # Docker's default capabilities and seccomp profile refuse.
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     timeout-minutes: 90
     outputs:
       version: ${{ steps.version.outputs.version }}
