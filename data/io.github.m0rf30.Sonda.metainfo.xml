@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.m0rf30.Sonda</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>sonda</name>
+  <summary>Disassemble, decompile and debug native binaries</summary>
+  <developer id="io.github.m0rf30">
+    <name>Gianluca Boiano</name>
+  </developer>
+  <description>
+    <p>
+      sonda is a workbench for reading machine code: the disassembly listing, the decompiled
+      pseudocode and the control-flow graph sit side by side, linked line by line, with a
+      debugger and an emulator one key away.
+    </p>
+    <p>Features:</p>
+    <ul>
+      <li>Disassembly of x86-64 and AArch64 ELF files, with function discovery and names from symbols, debug info, debuginfod and WARP signatures</li>
+      <li>Pseudocode from the Kuna decompiler, linked to the instructions it came from</li>
+      <li>Control-flow graph, hex view, cross references and a command palette</li>
+      <li>Emulation of a function without running the program</li>
+      <li>Patching with an assembler, and saving the patched file</li>
+      <li>A ptrace debugger with breakpoints, stepping, registers and memory</li>
+      <li>Matching decompilation: compile a C candidate and diff it against the original function</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.m0rf30.Sonda.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/main-dark.png</image>
+      <caption>Listing and pseudocode, linked line by line</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/graph-dark.png</image>
+      <caption>The control-flow graph</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/debug-dark.png</image>
+      <caption>Debugging a program</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/palette-dark.png</image>
+      <caption>The command palette</caption>
+    </screenshot>
+  </screenshots>
+  <url type="homepage">https://github.com/M0Rf30/sonda</url>
+  <url type="bugtracker">https://github.com/M0Rf30/sonda/issues</url>
+  <provides>
+    <binary>sonda</binary>
+    <mediatype>application/x-executable</mediatype>
+    <mediatype>application/x-pie-executable</mediatype>
+    <mediatype>application/x-sharedlib</mediatype>
+  </provides>
+  <categories>
+    <category>Development</category>
+    <category>Debugger</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <requires>
+    <display_length compare="ge">800</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <releases>
+    <release version="0.1.0" date="2026-12-08">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

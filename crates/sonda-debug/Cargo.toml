@@ -8,5 +8,5 @@ publish = false
 
 [dependencies]
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
-nix = { version = "0.31", default-features = false, features = ["ptrace", "signal", "process", "personality", "poll", "fs"] }
+nix = { version = "0.32", default-features = false, features = ["ptrace", "signal", "process", "personality", "poll", "fs"] }
 thiserror = "2.0.21"

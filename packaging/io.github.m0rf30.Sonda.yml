@@ -1,0 +1,87 @@
+# Build: flatpak-builder --user --install --force-clean build-dir packaging/io.github.m0rf30.Sonda.yml
+# Needs the org.freedesktop.Sdk and the Sdk.Extension.rust-stable and .llvm21 25.08 flatpaks.
+# After changing Cargo.lock, run packaging/gen-sources.sh to refresh cargo-sources.json.
+app-id: io.github.m0rf30.Sonda
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  # libclang for unicorn-engine-sys's bindgen.
+  - org.freedesktop.Sdk.Extension.llvm21
+command: sonda
+
+finish-args:
+  # Window system: gpui-ce renders through Vulkan on Wayland, with an X11 fallback.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Debugger: ptrace of the programs sonda starts (and, with the host's ptrace_scope, attaches to).
+  - --allow=devel
+  # Debuginfod: symbol and debug info lookups for the opened binary (DEBUGINFOD_URLS, else
+  # the elfutils public server).
+  - --share=network
+  # Binaries are opened from anywhere under the home folder; patched copies (`<file>.patched`)
+  # and per-file match sources (`<file>.sonda/`) are written next to them. Files elsewhere
+  # open through the file chooser portal, read-write only for the chosen file.
+  - --filesystem=home
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/sonda/cargo
+    CARGO_NET_OFFLINE: 'true'
+    LIBCLANG_PATH: /usr/lib/sdk/llvm21/lib
+    BINDGEN_EXTRA_CLANG_ARGS: -I/usr/lib/sdk/llvm21/lib/clang/21/include
+
+modules:
+  # The decompiler: sonda runs `kuna` from PATH. Its Ghidra processor specs sit in
+  # lib/kuna/specs, next to the executable, where it looks for them.
+  - name: kuna
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 kuna /app/lib/kuna/kuna
+      - install -d /app/share/kuna
+      - cp -r specs /app/share/kuna/specs
+      - ln -s ../../share/kuna/specs /app/lib/kuna/specs
+      - install -d /app/bin
+      - ln -s ../lib/kuna/kuna /app/bin/kuna
+      - install -Dm644 LICENSE NOTICE -t /app/share/licenses/kuna
+    sources:
+      - type: archive
+        url: https://github.com/Noelo-Lab/kuna/releases/download/v1.1016/kuna-v1.1016-linux-x86_64.tar.gz
+        sha256: ce218f871d6d28e73b5bb6daa15a174ed9ec088bb75bbb3dafca54b1bed44645
+        only-arches: [x86_64]
+      - type: archive
+        url: https://github.com/Noelo-Lab/kuna/releases/download/v1.1016/kuna-v1.1016-linux-arm64.tar.gz
+        sha256: 1ead869f0560d977b1a9d26870015b967cca25433617b166fc84a0e8dbab48e1
+        only-arches: [aarch64]
+      - type: archive
+        url: https://github.com/Noelo-Lab/kuna/releases/download/v1.1016/kuna-v1.1016-specs.tar.gz
+        sha256: e363adb2f60f31628b62dbab2d5a8845f0a1c5b927e119982e897974cb766bd0
+        strip-components: 0
+
+  - name: sonda
+    buildsystem: simple
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --locked
+      - cargo --offline build --release --locked -p sonda-gpui
+      - install -Dm755 target/release/sonda -t /app/bin
+      - install -Dm644 data/io.github.m0rf30.Sonda.desktop -t /app/share/applications
+      - install -Dm644 data/io.github.m0rf30.Sonda.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 data/icons/hicolor/scalable/apps/io.github.m0rf30.Sonda.svg -t /app/share/icons/hicolor/scalable/apps
+      - install -Dm644 sample/licchk sample/licchk.stripped sample/licchk.c -t /app/share/sonda/sample
+      - chmod 755 /app/share/sonda/sample/licchk /app/share/sonda/sample/licchk.stripped
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - .git
+          - target
+          - packaging
+          - design
+      - type: dir
+        path: ../design/sample
+        dest: sample
+      - cargo-sources.json

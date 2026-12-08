@@ -17,7 +17,7 @@ use crate::syntax::{self, Role, Spans};
 use crate::tour::{Did, Panel, Tour};
 use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
 
-actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, ZoomIn, ZoomOut, ZoomReset, OpenPalette, DebugRun, DebugRunWith, DebugStop, DebugStepOver, DebugStepInto, DebugFinish, ToggleBreakpoint, ToggleTour, CloseTour, DebugEmulated, ToggleHex, Publish, Quit]);
+actions!(sonda, [ToggleTheme, SelectNext, SelectPrevious, Emulate, EmulateWith, Assemble, Save, ToggleGraph, ExportWarp, ToggleMatch, ZoomIn, ZoomOut, ZoomReset, OpenPalette, DebugRun, DebugRunWith, DebugStop, DebugStepOver, DebugStepInto, DebugFinish, ToggleBreakpoint, ToggleTour, CloseTour, DebugEmulated, ToggleHex, Publish, Quit, OpenFile, OpenSample]);
 
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([
@@ -50,6 +50,7 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new("escape", CloseTour, Some("Workbench")),
         KeyBinding::new("ctrl-shift-p", OpenPalette, Some("Workbench")),
         KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-o", OpenFile, None),
     ]);
 }
 
@@ -250,20 +251,25 @@ fn signature_dir() -> std::path::PathBuf {
 /// matches beside the signature dir, so it can be pushed and shared.
 fn commit_match(bin: &str, name: &str, addr: u64, source: &std::path::Path, warp: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let repo = signature_dir().with_file_name("matches");
-    let git = |args: &[&str]| -> Result<(), String> {
-        let out = std::process::Command::new("git").arg("-C").arg(&repo).args(args).output().map_err(|e| format!("git: {e}"))?;
-        if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
-    };
     std::fs::create_dir_all(repo.join(bin)).map_err(|e| e.to_string())?;
-    if !repo.join(".git").exists() {
-        git(&["init", "-q"])?;
-    }
     std::fs::copy(source, repo.join(bin).join(format!("{name}.c"))).map_err(|e| e.to_string())?;
     if warp.exists() {
         std::fs::copy(warp, repo.join(bin).join(format!("{bin}.warp"))).map_err(|e| e.to_string())?;
     }
-    git(&["add", "-A", bin])?;
-    git(&["commit", "-qm", &format!("{bin}: {name} at {addr:x} (proven)")])?;
+    let git = |e: git2::Error| e.message().to_owned();
+    let handle = git2::Repository::init(&repo).map_err(git)?;
+    let mut index = handle.index().map_err(git)?;
+    index.add_all([bin], git2::IndexAddOption::DEFAULT, None).map_err(git)?;
+    index.write().map_err(git)?;
+    let tree = handle.find_tree(index.write_tree().map_err(git)?).map_err(git)?;
+    let parent = handle.head().ok().and_then(|h| h.peel_to_commit().ok());
+    if parent.as_ref().is_some_and(|p| p.tree_id() == tree.id()) {
+        return Err("nothing new to commit".to_owned());
+    }
+    // No git identity configured (as in a sandbox): commit as sonda.
+    let sig = handle.signature().or_else(|_| git2::Signature::now("sonda", "sonda@localhost")).map_err(git)?;
+    let message = format!("{bin}: {name} at {addr:x} (proven)");
+    handle.commit(Some("HEAD"), &sig, &sig, &message, &tree, &parent.iter().collect::<Vec<_>>()).map_err(git)?;
     Ok(repo)
 }
 
@@ -1806,7 +1812,7 @@ fn styled(text: String, spans: Spans, t: &Theme) -> StyledText {
 /// A panel header with tabs; the first is active.
 /// One design pixel (the unit of `metric` and the tokens) as a rem, so the whole UI follows
 /// the window's rem size.
-fn u(v: f32) -> gpui::Rems {
+pub(crate) fn u(v: f32) -> gpui::Rems {
     gpui::rems(v / 16.0)
 }
 
@@ -2745,6 +2751,31 @@ mod tests {
         assert_eq!(rename_subs("v1 = sub_1380(argv[1],sub_1400);", names), "v1 = verify(argv[1],decrypt);");
         // Unknown address, part of a longer identifier, or not hex: left alone.
         assert_eq!(rename_subs("sub_9999(); my_sub_1380; sub_1380x; sub_", names), "sub_9999(); my_sub_1380; sub_1380x; sub_");
+    }
+
+    #[test]
+    fn commit_match_commits_without_a_git_identity_and_refuses_repeats() {
+        let dir = std::env::temp_dir().join(format!("sonda-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Neither a user nor a system git config: the commit must still work.
+        unsafe {
+            std::env::set_var("XDG_DATA_HOME", dir.join("data"));
+            std::env::set_var("HOME", &dir);
+            std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+            std::env::set_var("GIT_CONFIG_SYSTEM", "/dev/null");
+        }
+        let source = dir.join("verify.c");
+        std::fs::write(&source, "int verify(void) { return 0; }\n").unwrap();
+        let none = dir.join("none.warp");
+        let repo = super::commit_match("licchk", "verify", 0x1380, &source, &none).unwrap();
+        assert_eq!(repo, dir.join("data/sonda/matches"));
+        let handle = git2::Repository::open(&repo).unwrap();
+        let head = handle.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.message().unwrap(), "licchk: verify at 1380 (proven)");
+        assert!(repo.join("licchk/verify.c").is_file());
+        assert!(super::commit_match("licchk", "verify", 0x1380, &source, &none).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

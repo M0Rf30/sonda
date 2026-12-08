@@ -1,7 +1,8 @@
 //! sonda on gpui-ce: the main workspace over sonda-core's analysis.
 //!
-//! `sonda-gpui [BINARY]`; without an argument it opens the licchk sample (`design/sample`).
+//! `sonda [BINARY]`; without an argument it opens a start screen with a file chooser (Ctrl+O).
 
+mod app;
 mod fonts;
 mod syntax;
 // The whole token set mirrors tokens.css; screens pick roles up as they are ported.
@@ -16,9 +17,6 @@ use tracing_subscriber::EnvFilter;
 
 use crate::theme::Theme;
 
-/// The stripped licchk sample, the binary the design was drawn from.
-const SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../design/sample/licchk.stripped");
-
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -26,14 +24,7 @@ fn main() {
         )
         .init();
 
-    let path = std::env::args_os().nth(1).unwrap_or_else(|| SAMPLE.into());
-    let bin = match sonda_core::Binary::open(&path) {
-        Ok(bin) => bin,
-        Err(e) => {
-            eprintln!("sonda: {e}");
-            std::process::exit(1);
-        }
-    };
+    let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
 
     application().run(move |cx: &mut App| {
         fonts::install(cx);
@@ -58,7 +49,7 @@ fn main() {
             app_id: Some("sonda".into()),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| cx.new(|cx| workbench::Workbench::new(path.clone().into(), bin, window, cx)))
+        cx.open_window(options, |window, cx| cx.new(|cx| app::Root::new(initial.clone(), window, cx)))
             .expect("open window");
         cx.activate(true);
     });

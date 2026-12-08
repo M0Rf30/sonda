@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=sonda
+GenericName=Disassembler and Debugger
+Comment=Disassemble, decompile and debug native binaries
+Exec=sonda %f
+Icon=io.github.m0rf30.Sonda
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.m0rf30.Sonda
+Categories=Development;Debugger;
+Keywords=disassembler;decompiler;debugger;reverse engineering;ELF;binary;
+MimeType=application/x-executable;application/x-pie-executable;application/x-sharedlib;
