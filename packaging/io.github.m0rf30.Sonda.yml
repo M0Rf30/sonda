@@ -1,14 +1,13 @@
+# Repackages the released Linux binaries (the same tarballs as the Linux tarball downloads).
 # Build: flatpak-builder --user --install --force-clean build-dir packaging/io.github.m0rf30.Sonda.yml
-# Needs the org.freedesktop.Sdk and the Sdk.Extension.rust-stable and .llvm21 25.08 flatpaks.
-# After changing Cargo.lock, run packaging/gen-sources.sh to refresh cargo-sources.json.
+# Needs the org.freedesktop.Platform and Sdk 25.08 flatpaks.
+# To pick up a new release, update the version in both sonda URLs and the two sha256 values (from
+# the release's .sha256 files). The release workflow builds its bundles from the tarballs it has
+# just built and swaps these two sources for them, so it needs no edit.
 app-id: io.github.m0rf30.Sonda
 runtime: org.freedesktop.Platform
 runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
-sdk-extensions:
-  - org.freedesktop.Sdk.Extension.rust-stable
-  # libclang for unicorn-engine-sys's bindgen.
-  - org.freedesktop.Sdk.Extension.llvm21
 command: sonda
 
 finish-args:
@@ -26,14 +25,6 @@ finish-args:
   # and per-file match sources (`<file>.sonda/`) are written next to them. Files elsewhere
   # open through the file chooser portal, read-write only for the chosen file.
   - --filesystem=home
-
-build-options:
-  append-path: /usr/lib/sdk/rust-stable/bin
-  env:
-    CARGO_HOME: /run/build/sonda/cargo
-    CARGO_NET_OFFLINE: 'true'
-    LIBCLANG_PATH: /usr/lib/sdk/llvm21/lib
-    BINDGEN_EXTRA_CLANG_ARGS: -I/usr/lib/sdk/llvm21/lib/clang/21/include
 
 modules:
   # The decompiler: sonda runs `kuna` from PATH. Its Ghidra processor specs sit in
@@ -65,23 +56,19 @@ modules:
   - name: sonda
     buildsystem: simple
     build-commands:
-      - cargo --offline fetch --manifest-path Cargo.toml --locked
-      - cargo --offline build --release --locked -p sonda-gpui
-      - install -Dm755 target/release/sonda -t /app/bin
+      - install -Dm755 sonda -t /app/bin
       - install -Dm644 data/io.github.m0rf30.Sonda.desktop -t /app/share/applications
       - install -Dm644 data/io.github.m0rf30.Sonda.metainfo.xml -t /app/share/metainfo
       - install -Dm644 data/icons/hicolor/scalable/apps/io.github.m0rf30.Sonda.svg -t /app/share/icons/hicolor/scalable/apps
       - install -Dm644 sample/licchk sample/licchk.stripped sample/licchk.c -t /app/share/sonda/sample
       - chmod 755 /app/share/sonda/sample/licchk /app/share/sonda/sample/licchk.stripped
+      - install -Dm644 LICENSE-MIT LICENSE-APACHE -t /app/share/licenses/io.github.m0rf30.Sonda
     sources:
-      - type: dir
-        path: ..
-        skip:
-          - .git
-          - target
-          - packaging
-          - design
-      - type: dir
-        path: ../design/sample
-        dest: sample
-      - cargo-sources.json
+      - type: archive
+        url: https://github.com/M0Rf30/sonda/releases/download/0.1.0/sonda-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+        sha256: 69598116590ddc664f852aeb22d896a3545aa8fd809211b867cf007765cc6b74
+        only-arches: [x86_64]
+      - type: archive
+        url: https://github.com/M0Rf30/sonda/releases/download/0.1.0/sonda-0.1.0-aarch64-unknown-linux-gnu.tar.gz
+        sha256: 6c7f4844b83247da6ffa189346e0b532c70ae732067e5bfaaa4945840c2ce431
+        only-arches: [aarch64]

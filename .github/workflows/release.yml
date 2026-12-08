@@ -172,9 +172,9 @@ jobs:
 
   flatpak:
     name: Flatpak bundle (${{ matrix.arch }})
-    needs: test
+    needs: [test, build]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -188,14 +188,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Cache Flatpak runtimes and build state
-        uses: actions/cache@v6
+      - name: Download Linux tarballs
+        uses: actions/download-artifact@v8
         with:
-          path: |
-            ~/.local/share/flatpak
-            .flatpak-builder
-          key: flatpak-${{ matrix.arch }}-25.08-${{ hashFiles('packaging/*', 'Cargo.lock') }}
-          restore-keys: flatpak-${{ matrix.arch }}-25.08-
+          pattern: sonda-*-unknown-linux-gnu
+          path: tarballs
+          merge-multiple: true
 
       - name: Install Flatpak tooling
         run: |
@@ -203,25 +201,38 @@ jobs:
           sudo apt-get install -y flatpak flatpak-builder
           flatpak remote-add --if-not-exists --user flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y --noninteractive --or-update flathub \
-            org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08 \
-            org.freedesktop.Sdk.Extension.rust-stable//25.08 org.freedesktop.Sdk.Extension.llvm21//25.08
+            org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
 
       - name: Build bundle
         run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, re
+          p = "packaging/io.github.m0rf30.Sonda.yml"
+          s = open(p).read()
+          def swap(m):
+              f = f"tarballs/sonda-{os.environ['VERSION']}-{m['arch']}-unknown-linux-gnu.tar.gz"
+              h = hashlib.sha256(open(f, "rb").read()).hexdigest()
+              return f"path: {os.path.abspath(f)}\n{m['ind']}sha256: {h}"
+          s, n = re.subn(r"url: \S+/sonda-\S+-(?P<arch>x86_64|aarch64)-unknown-linux-gnu\.tar\.gz\n(?P<ind>\s+)sha256: \w+", swap, s)
+          assert n == 2, n
+          open(p, "w").write(s)
+          PY
           flatpak-builder --user --disable-rofiles-fuse --force-clean \
             --default-branch=stable --repo=fp-repo fp-build packaging/io.github.m0rf30.Sonda.yml
-          name=sonda-${VERSION}-${{ matrix.arch }}.flatpak
+          name="sonda-${VERSION}-${{ matrix.arch }}.flatpak"
+          mkdir -p dist
           flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
-            fp-repo "$name" io.github.m0rf30.Sonda stable
-          sha256sum "$name" > "$name.sha256"
-          ls -lh "$name"
+            fp-repo "dist/${name}" io.github.m0rf30.Sonda stable
+          (cd dist && sha256sum "${name}" > "${name}.sha256")
+          ls -l dist
 
       - uses: actions/upload-artifact@v7
         with:
           name: sonda-flatpak-${{ matrix.arch }}
           path: |
-            sonda-*.flatpak
-            sonda-*.flatpak.sha256
+            dist/*.flatpak
+            dist/*.flatpak.sha256
           if-no-files-found: error
 
   release:
@@ -313,3 +324,15 @@ jobs:
             artifacts/*.flatpak
             artifacts/*.flatpak.sha256
           generate_release_notes: false
+
+      # Publishes the new bundles to the Flatpak repository right away. Without
+      # the token the repository's own 30-minute check picks the release up.
+      - name: Trigger Flatpak repository rebuild
+        env:
+          GH_TOKEN: ${{ secrets.FLATPAK_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::FLATPAK_DISPATCH_TOKEN not set: M0Rf30/flatpak picks the release up on its next scheduled check"
+            exit 0
+          fi
+          gh api repos/M0Rf30/flatpak/dispatches -f event_type=app-released

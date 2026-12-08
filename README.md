@@ -60,8 +60,8 @@ flatpak-builder --user --install --force-clean build packaging/io.github.m0rf30.
 ```
 
 Building needs cmake and a C++ compiler (unicorn and keystone) plus the gpui-ce system libraries
-(xkbcommon, Wayland/X11, fontconfig). `cargo test --workspace` also needs `gcc` and `readelf`. After
-changing `Cargo.lock`, run `packaging/gen-sources.sh` to refresh the Flatpak's `cargo-sources.json`.
+(xkbcommon, Wayland/X11, fontconfig). `cargo test --workspace` also needs `gcc` and `readelf`.
+The Flatpak manifest repackages the released Linux tarballs rather than building from source.
 
 The design system is in [design/system/sonda/DESIGN.md](design/system/sonda/DESIGN.md).
 
