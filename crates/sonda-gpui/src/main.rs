@@ -1,4 +1,4 @@
-//! sonda on gpui-ce: the main workspace over sonda-core's analysis.
+//! sonda on gpui: the main workspace over sonda-core's analysis.
 //!
 //! `sonda [BINARY]`; without an argument it opens a start screen with a file chooser (Ctrl+O).
 
@@ -11,7 +11,9 @@ mod theme;
 mod tour;
 mod workbench;
 
-use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
 use gpui_platform::application;
 use tracing_subscriber::EnvFilter;
 
@@ -20,7 +22,8 @@ use crate::theme::Theme;
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,wgpu=warn,naga=warn")),
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,wgpu=warn,naga=warn")),
         )
         .init();
 
@@ -43,14 +46,23 @@ fn main() {
         .detach();
 
         let options = WindowOptions {
-            titlebar: Some(TitlebarOptions { title: Some("sonda".into()), ..Default::default() }),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.0), px(900.0)), cx))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("sonda".into()),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1440.0), px(900.0)),
+                cx,
+            ))),
             window_min_size: Some(size(px(800.0), px(480.0))),
-            app_id: Some("sonda".into()),
+            app_id: Some("io.github.m0rf30.Sonda".into()),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| cx.new(|cx| app::Root::new(initial.clone(), window, cx)))
-            .expect("open window");
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| app::Root::new(initial.clone(), window, cx))
+        })
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

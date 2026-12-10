@@ -4,16 +4,21 @@
 use sonda_core::Binary;
 use sonda_emu::{Arg, Emulator, Stop, decoded_strings};
 
-const SAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../design/sample/licchk.stripped");
+const SAMPLE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../design/sample/licchk.stripped"
+);
 
 const K_BLOB: [u8; 25] = [
-    0x13, 0x36, 0x3c, 0x3a, 0x31, 0x2c, 0x3a, 0x7f, 0x10, 0x14, 0x73, 0x7f, 0x28, 0x3a, 0x33, 0x3c, 0x30, 0x32, 0x3a, 0x7f, 0x3d,
-    0x3e, 0x3c, 0x34, 0x71,
+    0x13, 0x36, 0x3c, 0x3a, 0x31, 0x2c, 0x3a, 0x7f, 0x10, 0x14, 0x73, 0x7f, 0x28, 0x3a, 0x33, 0x3c,
+    0x30, 0x32, 0x3a, 0x7f, 0x3d, 0x3e, 0x3c, 0x34, 0x71,
 ];
 
 /// `checksum` in licchk.c.
 fn checksum(s: &str) -> u32 {
-    s.bytes().fold(5381u32, |h, c| (h << 5).wrapping_add(h).wrapping_add(u32::from(c)))
+    s.bytes().fold(5381u32, |h, c| {
+        (h << 5).wrapping_add(h).wrapping_add(u32::from(c))
+    })
 }
 
 /// A key `verify` in licchk.c accepts for `user`.
@@ -44,10 +49,18 @@ fn decrypt_writes_the_license_string() {
     // 4 setup + nop + 9 loop iterations of 6 + terminator store + ret.
     assert_eq!((run.insns, run.trace.len()), (61, 61));
     assert_eq!(run.trace[0], 0x1400);
-    assert!(run.writes.iter().any(|w| w.addr <= out && out + 26 <= w.addr + w.len as u64));
+    assert!(
+        run.writes
+            .iter()
+            .any(|w| w.addr <= out && out + 26 <= w.addr + w.len as u64)
+    );
     let strings = decoded_strings(&run, &emu);
     assert!(strings.contains(&(out, expected)), "{strings:?}");
-    assert!(emu.regs().iter().any(|&(n, v)| n == "rip" && v == sonda_emu::STUB_BASE));
+    assert!(
+        emu.regs()
+            .iter()
+            .any(|&(n, v)| n == "rip" && v == sonda_emu::STUB_BASE)
+    );
 }
 
 #[test]
@@ -65,14 +78,22 @@ fn verify_runs_through_imports() {
     let mut emu = emulator();
     // sub_1380 is verify(user, key): strlen and strtoul are libc stubs, the stack canary is checked.
     let user = "alice";
-    let ok = emu.call(0x1380, &[Arg::cstr(user), Arg::cstr(&valid_key(user))]).unwrap();
+    let ok = emu
+        .call(0x1380, &[Arg::cstr(user), Arg::cstr(&valid_key(user))])
+        .unwrap();
     assert_eq!((ok.stop, ok.ret as u32 as i32), (Stop::Returned, 0));
 
-    let bad = emu.call(0x1380, &[Arg::cstr(user), Arg::cstr("0000-0000-0000-0000")]).unwrap();
+    let bad = emu
+        .call(0x1380, &[Arg::cstr(user), Arg::cstr("0000-0000-0000-0000")])
+        .unwrap();
     assert_eq!(bad.ret as u32 as i32, -4);
-    let short = emu.call(0x1380, &[Arg::cstr(user), Arg::cstr("nope")]).unwrap();
+    let short = emu
+        .call(0x1380, &[Arg::cstr(user), Arg::cstr("nope")])
+        .unwrap();
     assert_eq!(short.ret as u32 as i32, -1);
-    let sep = emu.call(0x1380, &[Arg::cstr(user), Arg::cstr("0000+0000-0000-0000")]).unwrap();
+    let sep = emu
+        .call(0x1380, &[Arg::cstr(user), Arg::cstr("0000+0000-0000-0000")])
+        .unwrap();
     assert_eq!(sep.ret as u32 as i32, -2);
 }
 
@@ -81,7 +102,11 @@ fn main_prints_through_stubs() {
     let mut emu = emulator();
     let user = "alice";
     let mut argv = |key: &str| {
-        let ptrs = [emu.alloc_bytes(b"licchk\0").unwrap(), emu.alloc_bytes(format!("{user}\0").as_bytes()).unwrap(), emu.alloc_bytes(format!("{key}\0").as_bytes()).unwrap()];
+        let ptrs = [
+            emu.alloc_bytes(b"licchk\0").unwrap(),
+            emu.alloc_bytes(format!("{user}\0").as_bytes()).unwrap(),
+            emu.alloc_bytes(format!("{key}\0").as_bytes()).unwrap(),
+        ];
         let table: Vec<u8> = ptrs.iter().flat_map(|p| p.to_le_bytes()).collect();
         emu.alloc_bytes(&table).unwrap()
     };
@@ -91,7 +116,12 @@ fn main_prints_through_stubs() {
     assert_eq!((&run.stop, run.ret as u32), (&Stop::Returned, 0));
     assert_eq!(run.stdout, "License OK, welcome back.\n");
     let strings = decoded_strings(&run, &emu);
-    assert!(strings.iter().any(|(_, s)| s == "License OK, welcome back."), "{strings:?}");
+    assert!(
+        strings
+            .iter()
+            .any(|(_, s)| s == "License OK, welcome back."),
+        "{strings:?}"
+    );
 
     let run = emu.call(0x10a0, &[Arg::Int(3), Arg::Int(bad)]).unwrap();
     assert_eq!(run.ret as u32, 1);
@@ -137,7 +167,12 @@ fn records_register_effects() {
     emu.set_step_cap(5);
     assert_eq!(emu.call(0x1400, &[Arg::buffer(64)]).unwrap().steps.len(), 5);
     emu.set_record(false);
-    assert!(emu.call(0x1400, &[Arg::buffer(64)]).unwrap().steps.is_empty());
+    assert!(
+        emu.call(0x1400, &[Arg::buffer(64)])
+            .unwrap()
+            .steps
+            .is_empty()
+    );
 }
 
 #[test]
@@ -145,9 +180,15 @@ fn arg_parse_forms() {
     assert_eq!(Arg::parse(" 0x10 ").unwrap(), Arg::Int(16));
     assert_eq!(Arg::parse("42").unwrap(), Arg::Int(42));
     assert_eq!(Arg::parse("-1").unwrap(), Arg::Int(u64::MAX));
-    assert_eq!(Arg::parse(r#""a\n\x41\101\"b""#).unwrap(), Arg::Bytes(b"a\nAA\"b\0".to_vec()));
+    assert_eq!(
+        Arg::parse(r#""a\n\x41\101\"b""#).unwrap(),
+        Arg::Bytes(b"a\nAA\"b\0".to_vec())
+    );
     assert_eq!(Arg::parse("buf:3").unwrap(), Arg::Bytes(vec![0; 3]));
-    assert_eq!(Arg::parse("hex:de ad_BE").unwrap(), Arg::Bytes(vec![0xde, 0xad, 0xbe]));
+    assert_eq!(
+        Arg::parse("hex:de ad_BE").unwrap(),
+        Arg::Bytes(vec![0xde, 0xad, 0xbe])
+    );
     for bad in ["", "abc", "\"open", "hex:abc", "hex:zz", "buf:x", r#""\q""#] {
         assert!(Arg::parse(bad).is_err(), "{bad:?}");
     }
@@ -157,7 +198,9 @@ fn arg_parse_forms() {
 fn call_text_splits_quoted_commas() {
     let mut emu = emulator();
     let key = valid_key("alice");
-    let ok = emu.call_text(0x1380, &format!("\"alice\", \"{key}\"")).unwrap();
+    let ok = emu
+        .call_text(0x1380, &format!("\"alice\", \"{key}\""))
+        .unwrap();
     assert_eq!((ok.stop, ok.ret as u32), (Stop::Returned, 0));
     let run = emu.call_text(0x1240, r#""a,b\",c""#).unwrap();
     assert_eq!(run.ret as u32, checksum("a,b\",c"));
@@ -191,7 +234,8 @@ mod interactive {
 
     fn started() -> Emulator {
         let mut emu = emulator();
-        emu.start(0x1380, &[Arg::cstr("x"), Arg::cstr(KEY)]).unwrap();
+        emu.start(0x1380, &[Arg::cstr("x"), Arg::cstr(KEY)])
+            .unwrap();
         emu
     }
 
@@ -235,7 +279,9 @@ mod interactive {
         assert_eq!(emu.backtrace(), [0x13a1]);
 
         // cont to the end: verify returns -4 (checksum mismatch).
-        let EmuEvent::Returned(ret) = emu.cont().unwrap() else { panic!() };
+        let EmuEvent::Returned(ret) = emu.cont().unwrap() else {
+            panic!()
+        };
         assert_eq!(ret as u32 as i32, -4);
         assert!(!emu.is_running());
         assert!(matches!(emu.step(), Err(sonda_emu::Error::NotRunning)));
@@ -274,7 +320,13 @@ mod interactive {
 
     #[test]
     fn session_runs_on_its_own_thread() {
-        let s = EmuSession::spawn(std::path::Path::new(SAMPLE), 0x1380, vec![Arg::cstr("x"), Arg::cstr(KEY)], vec![0x13a1]).unwrap();
+        let s = EmuSession::spawn(
+            std::path::Path::new(SAMPLE),
+            0x1380,
+            vec![Arg::cstr("x"), Arg::cstr(KEY)],
+            vec![0x13a1],
+        )
+        .unwrap();
         fn send_sync<T: Send + Sync>(_: &T) {}
         send_sync(&s);
         std::thread::scope(|t| {
@@ -282,7 +334,9 @@ mod interactive {
         });
         assert_eq!(s.backtrace().unwrap(), [0x13a1]);
         assert_eq!(s.breakpoints().unwrap(), [0x13a1]);
-        let EmuEvent::Returned(ret) = s.cont().unwrap() else { panic!() };
+        let EmuEvent::Returned(ret) = s.cont().unwrap() else {
+            panic!()
+        };
         assert_eq!(ret as u32 as i32, -4);
     }
 }
@@ -304,7 +358,13 @@ fn endless_loop_times_out_and_concurrent_runs_do_not() {
         for _ in 0..4 {
             s.spawn(|| {
                 for _ in 0..100 {
-                    let r = Emulator::new(&bin).unwrap().call(0x1380, &[Arg::cstr("alice"), Arg::cstr("0000-0000-0000-0000")]).unwrap();
+                    let r = Emulator::new(&bin)
+                        .unwrap()
+                        .call(
+                            0x1380,
+                            &[Arg::cstr("alice"), Arg::cstr("0000-0000-0000-0000")],
+                        )
+                        .unwrap();
                     assert_eq!(r.stop, Stop::Returned);
                 }
             });

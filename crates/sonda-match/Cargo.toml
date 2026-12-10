@@ -3,6 +3,7 @@ name = "sonda-match"
 description = "sonda's matching decompilation: compile a C candidate and diff it against the original function with objdiff"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
@@ -15,10 +16,11 @@ emu = ["dep:sonda-emu"]
 sonda-core = { path = "../sonda-core" }
 sonda-emu = { path = "../sonda-emu", optional = true }
 objdiff-core = { version = "3.8.3", default-features = false, features = ["std", "x86", "arm64"] }
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
-object = { version = "0.41.0", default-features = false, features = ["read_core", "write", "elf", "std"] }
-tempfile = "3"
-thiserror = "2.0.21"
+iced-x86 = { workspace = true, features = ["instr_info"] }
+object = { workspace = true, features = ["write"] }
+libc.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
 
 [[test]]
 name = "licchk"

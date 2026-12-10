@@ -10,6 +10,7 @@ use object::{RelocationFlags, SectionFlags, elf};
 use sonda_core::{Arch, Binary, Section};
 use sonda_emu::{Arg, Emulator, Run, Stop};
 
+use crate::target::base_name;
 use crate::{Error, Result};
 
 /// The two functions run on one input.
@@ -111,10 +112,6 @@ fn buffers(emu: &Emulator, args: &[Arg], run: &Run) -> Result<Vec<Vec<u8>>> {
         .collect()
 }
 
-fn base_name(n: &str) -> &str {
-    n.split('@').next().unwrap_or(n)
-}
-
 fn align_up(v: u64, a: u64) -> u64 {
     v.next_multiple_of(a.max(1))
 }
@@ -183,6 +180,9 @@ impl Aux {
     }
 }
 
+/// The most data a candidate may add to the image, zero-filled or not.
+const MAX_CANDIDATE_BYTES: u64 = 64 << 20;
+
 /// Appends the candidate's sections to a copy of `bin` and returns it with the candidate function's address.
 fn link(
     bin: &Binary,
@@ -212,11 +212,13 @@ fn link(
         imports.entry(base_name(n).to_owned()).or_insert(slot);
     }
 
-    // Layout: allocated sections one after the other, past the image and far from anything it maps.
+    // Layout: zero-filled sections first, as an image section of their own that the emulator
+    // maps as zero pages; then the initialised sections one after the other, which are the
+    // bytes copied into the image; past the image and far from anything it maps.
     let end = bin.sections.iter().map(Section::end).max().unwrap_or(0);
     let base = align_up(end, 0x1000) + 0x10000;
-    let mut blob: Vec<u8> = Vec::new();
     let mut at: HashMap<object::SectionIndex, u64> = HashMap::new();
+    let mut loaded: Vec<object::Section> = Vec::new();
     for s in file.sections() {
         let SectionFlags::Elf { sh_flags, .. } = s.flags() else {
             continue;
@@ -229,18 +231,42 @@ fn link(
         {
             continue;
         }
-        let off = align_up(blob.len() as u64, s.align());
-        blob.resize(off as usize, 0);
-        match s.kind() {
-            object::SectionKind::UninitializedData | object::SectionKind::UninitializedTls => {
-                blob.resize(blob.len() + s.size() as usize, 0);
-            }
-            _ => blob.extend_from_slice(s.data()?),
+        loaded.push(s);
+    }
+    let zero_fill = |s: &object::Section| {
+        matches!(
+            s.kind(),
+            object::SectionKind::UninitializedData | object::SectionKind::UninitializedTls
+        )
+    };
+    let mut bss_len = 0u64;
+    for s in loaded.iter().filter(|s| zero_fill(s)) {
+        let off = align_up(bss_len, s.align());
+        bss_len = off.saturating_add(s.size());
+        if bss_len > MAX_CANDIDATE_BYTES {
+            return Err(err(format!(
+                "the candidate's zero-initialised data is over {} MiB",
+                MAX_CANDIDATE_BYTES >> 20
+            )));
         }
         at.insert(s.index(), base + off);
     }
+    let init_base = base + align_up(bss_len, 0x1000);
+    let mut blob: Vec<u8> = Vec::new();
+    for s in loaded.iter().filter(|s| !zero_fill(s)) {
+        let off = align_up(blob.len() as u64, s.align());
+        if off.saturating_add(s.size()) > MAX_CANDIDATE_BYTES {
+            return Err(err(format!(
+                "the candidate's data is over {} MiB",
+                MAX_CANDIDATE_BYTES >> 20
+            )));
+        }
+        blob.resize(off as usize, 0);
+        blob.extend_from_slice(s.data()?);
+        at.insert(s.index(), init_base + off);
+    }
     let mut aux = Aux {
-        base: base + align_up(blob.len() as u64, 16),
+        base: init_base + align_up(blob.len() as u64, 16),
         bytes: Vec::new(),
         tramps: HashMap::new(),
         cells: HashMap::new(),
@@ -312,7 +338,7 @@ fn link(
                 (None, None) => unreachable!("every symbol resolves to an address or a slot"),
             };
             if bin.arch == Arch::Aarch64 {
-                let at = (place - base) as usize;
+                let at = (place - init_base) as usize;
                 let through_got = matches!(
                     r_type,
                     elf::R_AARCH64_ADR_GOT_PAGE | elf::R_AARCH64_LD64_GOT_LO12_NC
@@ -327,7 +353,7 @@ fn link(
                     code: blob.get(at..at + 4).unwrap_or(&[]),
                 };
                 let value = a64_reloc(&reloc, &mut aux, direct)?;
-                patches.push((place - base, value));
+                patches.push((place - init_base, value));
                 continue;
             }
             let (value, size): (i64, usize) = match r_type {
@@ -371,13 +397,13 @@ fn link(
                     "relocation at {place:#x} is out of range ({value:#x})"
                 )));
             }
-            patches.push((place - base, value.to_le_bytes()[..size].to_vec()));
+            patches.push((place - init_base, value.to_le_bytes()[..size].to_vec()));
         }
     }
     for (off, bytes) in patches {
         blob[off as usize..off as usize + bytes.len()].copy_from_slice(&bytes);
     }
-    blob.resize((aux.base - base) as usize, 0);
+    blob.resize((aux.base - init_base) as usize, 0);
     blob.extend_from_slice(&aux.bytes);
 
     let cand_addr = file
@@ -393,9 +419,20 @@ fn link(
         Binary::parse(bin.name.clone(), bin.data.clone()).map_err(|e| err(e.to_string()))?;
     let off = image.data.len() as u64;
     image.data.extend_from_slice(&blob);
+    if bss_len > 0 {
+        // No file bytes: the emulator maps these pages zeroed.
+        image.sections.push(Section {
+            name: ".sonda.candidate.bss".into(),
+            addr: base,
+            size: bss_len,
+            file_range: None,
+            exec: false,
+            write: true,
+        });
+    }
     image.sections.push(Section {
         name: ".sonda.candidate".into(),
-        addr: base,
+        addr: init_base,
         size: blob.len() as u64,
         file_range: Some((off, blob.len() as u64)),
         exec: true,

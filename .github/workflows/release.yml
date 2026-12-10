@@ -17,10 +17,12 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Native libraries needed by gpui-ce (xkbcommon incl. the X11 flavour, Wayland, XCB,
+  # Native libraries needed by gpui (xkbcommon incl. the X11 flavour, Wayland, XCB,
   # fontconfig, EGL/GLES headers; Vulkan itself is dlopen()ed at runtime), plus cmake and a C++
-  # compiler for unicorn-engine and keystone (libclang for the bindgen of the former), and gcc/binutils for the tests that compile and
-  # inspect C. Per gpui-ce's SETUP.md, Ubuntu 24.04.
+  # compiler for unicorn-engine and keystone (libclang for the bindgen of the former), and
+  # gcc/binutils for the build scripts. Per gpui's SETUP.md, Ubuntu 24.04. The X11 packages are
+  # needed because the workspace Cargo.toml builds gpui_platform with its `x11` feature; drop them
+  # together with that feature.
   APT_DEPS: >-
     build-essential
     cmake
@@ -41,9 +43,11 @@ env:
     libglib2.0-dev
     libfontconfig-dev
 
-# Two concurrent releases would race onto the same GitHub Release's asset list.
+# Runs for the same ref queue, so two pushes of one tag cannot race onto the same GitHub Release's
+# asset list. Different refs get their own group: with one shared group GitHub drops all but the
+# newest pending run, so a second tag pushed while the first builds would never be released.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -56,6 +60,9 @@ jobs:
   # design/sample, which gen.py builds with Arch's gcc and aarch64-linux-gnu-gcc. Ubuntu's older
   # compilers allocate registers differently and default to C17 (`strtoul` instead of
   # `__isoc23_strtoul`), so those tests can only pass with the samples' toolchain.
+  # The release binaries are built on Ubuntu below, so this job proves the source, not those exact
+  # binaries: the `build` job's `cargo build --locked` on the shipped toolchain is the check that
+  # the same lockfile compiles there.
   test:
     name: Build, test, lint
     runs-on: ubuntu-24.04

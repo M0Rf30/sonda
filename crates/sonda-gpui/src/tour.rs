@@ -1,7 +1,6 @@
 //! The interactive walkthrough (F1, and on first launch): each step points at a panel, says
 //! what to do, and completes itself when the workbench reports that action.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// Panels a step can point at.
@@ -121,13 +120,11 @@ pub const STEPS: &[Step] = &[
 
 pub struct Tour {
     pub step: usize,
-    /// Actions seen since the current step began.
-    seen: HashSet<Did>,
 }
 
 impl Tour {
     pub fn new() -> Self {
-        Self { step: 0, seen: HashSet::new() }
+        Self { step: 0 }
     }
 
     pub fn current(&self) -> &'static Step {
@@ -136,7 +133,6 @@ impl Tour {
 
     /// Records `did`; returns whether that completed the current step (and moved on).
     pub fn saw(&mut self, did: Did) -> bool {
-        self.seen.insert(did);
         if self.current().wait == Some(did) && self.step + 1 < STEPS.len() {
             self.go(self.step + 1);
             return true;
@@ -159,7 +155,6 @@ impl Tour {
 
     fn go(&mut self, step: usize) {
         self.step = step;
-        self.seen.clear();
     }
 }
 

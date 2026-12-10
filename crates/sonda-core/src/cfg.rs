@@ -5,7 +5,7 @@
 //! every branch, jump, `ret`, `ud2`/`int3` and call to a function that never returns. Edges to
 //! other functions (tail jumps) are not recorded; the jump is still an [`Xref`](crate::Xref).
 //! Unreachable blocks are kept and marked, except for the alignment padding that trails the
-//! last reachable block.
+//! last reachable block (and the edges that lead into it).
 //!
 //! On x86-64, indirect jumps are resolved when they match the position-independent switch idiom
 //! of GCC and Clang (AArch64 indirect jumps end their block with no successors):
@@ -81,12 +81,17 @@ const MAX_CASES: u64 = 1 << 16;
 pub(crate) fn build(bin: &Binary, insns: &[Decoded], noreturn: &BTreeSet<u64>) -> Built {
     let n = insns.len();
     if n == 0 {
-        return Built { blocks: Vec::new(), switches: Vec::new() };
+        return Built {
+            blocks: Vec::new(),
+            switches: Vec::new(),
+        };
     }
     let ix_of = |a: u64| insns.binary_search_by_key(&a, |i| i.ip).ok();
     let flows: Vec<Flow> = insns.iter().map(|i| i.flow).collect();
     let ends_noreturn = |ix: usize| match flows[ix] {
-        Flow::Call(t) => t.or(insns[ix].mem_ref).is_some_and(|a| noreturn.contains(&a)),
+        Flow::Call(t) => t
+            .or(insns[ix].mem_ref)
+            .is_some_and(|a| noreturn.contains(&a)),
         _ => false,
     };
 
@@ -127,7 +132,12 @@ pub(crate) fn build(bin: &Binary, insns: &[Decoded], noreturn: &BTreeSet<u64>) -
         .map(|(b, &first)| {
             let next = starts.get(b + 1).copied().unwrap_or(n);
             let last = next - 1;
-            let fall = || (next < n).then(|| Edge { to: insns[next].ip, kind: EdgeKind::FallThrough });
+            let fall = || {
+                (next < n).then(|| Edge {
+                    to: insns[next].ip,
+                    kind: EdgeKind::FallThrough,
+                })
+            };
             let to = |t: u64, kind| ix_of(t).map(|_| Edge { to: t, kind });
             let mut succs = Vec::new();
             match flows[last] {
@@ -138,13 +148,22 @@ pub(crate) fn build(bin: &Binary, insns: &[Decoded], noreturn: &BTreeSet<u64>) -
                 Flow::Jump(Some(t)) => succs.extend(to(t, EdgeKind::Jump)),
                 Flow::Jump(None) => {
                     let table = switches.iter().find(|(a, _)| *a == insns[last].ip);
-                    succs.extend(table.into_iter().flat_map(|(_, ts)| ts).map(|&t| Edge { to: t, kind: EdgeKind::Switch }));
+                    succs.extend(table.into_iter().flat_map(|(_, ts)| ts).map(|&t| Edge {
+                        to: t,
+                        kind: EdgeKind::Switch,
+                    }));
                 }
                 Flow::Return | Flow::Stop => {}
                 Flow::Call(_) if ends_noreturn(last) => {}
                 Flow::Call(_) | Flow::Next => succs.extend(fall()),
             }
-            Block { start: insns[first].ip, end: insns[last].next_ip(), insns: first..next, succs, reachable: false }
+            Block {
+                start: insns[first].ip,
+                end: insns[last].next_ip(),
+                insns: first..next,
+                succs,
+                reachable: false,
+            }
         })
         .collect();
 
@@ -154,7 +173,9 @@ pub(crate) fn build(bin: &Binary, insns: &[Decoded], noreturn: &BTreeSet<u64>) -
     while let Some(b) = work.pop() {
         for e in 0..blocks[b].succs.len() {
             let to = blocks[b].succs[e].to;
-            let t = blocks.binary_search_by_key(&to, |x| x.start).expect("edges end at block starts");
+            let t = blocks
+                .binary_search_by_key(&to, |x| x.start)
+                .expect("edges end at block starts");
             if !blocks[t].reachable {
                 blocks[t].reachable = true;
                 work.push(t);
@@ -169,6 +190,11 @@ pub(crate) fn build(bin: &Binary, insns: &[Decoded], noreturn: &BTreeSet<u64>) -
         }
         blocks.pop();
     }
+    // Dead code just before the padding can still branch or fall into it.
+    let ends = blocks.last().map_or(0, |b| b.end);
+    for b in &mut blocks {
+        b.succs.retain(|e| e.to < ends);
+    }
     Built { blocks, switches }
 }
 
@@ -177,7 +203,9 @@ fn is_padding(d: &Decoded) -> bool {
         Raw::X86(i) => match i.mnemonic() {
             Mnemonic::Nop | Mnemonic::Int3 => true,
             Mnemonic::Xchg => {
-                i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register()
+                i.op0_kind() == OpKind::Register
+                    && i.op1_kind() == OpKind::Register
+                    && i.op0_register() == i.op1_register()
             }
             _ => false,
         },
@@ -194,14 +222,23 @@ fn jump_table(bin: &Binary, insns: &[Decoded], at: usize, lo: u64, hi: u64) -> O
     if jmp.op0_kind() != OpKind::Register {
         return None;
     }
-    let window: Vec<&Instruction> = insns[at.saturating_sub(IDIOM_WINDOW)..at].iter().filter_map(Decoded::x86).collect();
-    let reg_op = |i: &Instruction| (i.op0_kind() == OpKind::Register).then(|| i.op0_register().full_register());
+    let window: Vec<&Instruction> = insns[at.saturating_sub(IDIOM_WINDOW)..at]
+        .iter()
+        .filter_map(Decoded::x86)
+        .collect();
+    let reg_op = |i: &Instruction| {
+        (i.op0_kind() == OpKind::Register).then(|| i.op0_register().full_register())
+    };
 
     // add rY, rX
     let y = jmp.op0_register().full_register();
     let (add_ix, x) = window.iter().enumerate().rev().find_map(|(ix, i)| {
-        let is_add = i.mnemonic() == Mnemonic::Add && reg_op(i) == Some(y) && i.op1_kind() == OpKind::Register;
-        is_add.then(|| (ix, i.op1_register().full_register())).filter(|&(_, x)| x != y)
+        let is_add = i.mnemonic() == Mnemonic::Add
+            && reg_op(i) == Some(y)
+            && i.op1_kind() == OpKind::Register;
+        is_add
+            .then(|| (ix, i.op1_register().full_register()))
+            .filter(|&(_, x)| x != y)
     })?;
     // movsxd rY, [rX + idx*4]
     let load_ix = window[..add_ix].iter().rposition(|&i| {
@@ -214,7 +251,10 @@ fn jump_table(bin: &Binary, insns: &[Decoded], at: usize, lo: u64, hi: u64) -> O
             && i.memory_displacement64() == 0
     })?;
     // lea rX, [rip + table]
-    let table = window[..load_ix].iter().rev().find_map(|&i| disasm::address_into(i, x).filter(|_| i.mnemonic() == Mnemonic::Lea))?;
+    let table = window[..load_ix]
+        .iter()
+        .rev()
+        .find_map(|&i| disasm::address_into(i, x).filter(|_| i.mnemonic() == Mnemonic::Lea))?;
 
     // cmp idx, N ; ja/jae/jbe/jb: the bound on the index.
     let cases = window.windows(2).rev().find_map(|w| {
@@ -233,7 +273,9 @@ fn jump_table(bin: &Binary, insns: &[Decoded], at: usize, lo: u64, hi: u64) -> O
         return None;
     }
 
-    let bytes = bin.bytes_at(table).filter(|b| b.len() / 4 >= cases as usize)?;
+    let bytes = bin
+        .bytes_at(table)
+        .filter(|b| b.len() / 4 >= cases as usize)?;
     let mut targets = BTreeSet::new();
     for entry in bytes.as_chunks::<4>().0.iter().take(cases as usize) {
         let off = i32::from_le_bytes(*entry);
@@ -263,7 +305,10 @@ fn is_immediate(k: OpKind) -> bool {
 impl Function {
     /// Index into [`Function::blocks`] of the block containing `addr`.
     pub fn block_index_at(&self, addr: u64) -> Option<usize> {
-        let ix = self.blocks.partition_point(|b| b.start <= addr).checked_sub(1)?;
+        let ix = self
+            .blocks
+            .partition_point(|b| b.start <= addr)
+            .checked_sub(1)?;
         self.blocks[ix].contains(addr).then_some(ix)
     }
 
@@ -353,13 +398,19 @@ pub fn layout(f: &Function, m: &Metrics) -> Layout {
     let mut edges: Vec<(usize, usize, EdgeKind)> = Vec::new();
     for (b, block) in f.blocks.iter().enumerate() {
         for e in &block.succs {
-            let to = f.blocks.binary_search_by_key(&e.to, |x| x.start).expect("edges end at block starts");
+            let to = f
+                .blocks
+                .binary_search_by_key(&e.to, |x| x.start)
+                .expect("edges end at block starts");
             edges.push((b, to, e.kind));
         }
     }
     let reachable: Vec<bool> = f.blocks.iter().map(|b| b.reachable).collect();
     // Edges out of dead code don't pull live blocks down.
-    let used: Vec<bool> = edges.iter().map(|&(a, b, _)| reachable[a] || !reachable[b]).collect();
+    let used: Vec<bool> = edges
+        .iter()
+        .map(|&(a, b, _)| reachable[a] || !reachable[b])
+        .collect();
 
     // Break cycles: DFS edges onto the stack are back edges.
     let mut out: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -424,7 +475,11 @@ pub fn layout(f: &Function, m: &Metrics) -> Layout {
         .enumerate()
         .map(|(b, block)| {
             let chars = insn_chars(f, block, m);
-            Item { layer: layer[b], w: chars * m.char_width + 2.0 * m.padding, h: block.insns.len() as f32 * m.row_height + 2.0 * m.padding }
+            Item {
+                layer: layer[b],
+                w: chars * m.char_width + 2.0 * m.padding,
+                h: block.insns.len() as f32 * m.row_height + 2.0 * m.padding,
+            }
         })
         .collect();
     let mut chain: Vec<Option<Vec<usize>>> = Vec::with_capacity(edges.len());
@@ -437,7 +492,11 @@ pub fn layout(f: &Function, m: &Metrics) -> Layout {
         }
         let mut path = vec![a];
         for l in layer[a] + 1..layer[b] {
-            items.push(Item { layer: l, w: 0.0, h: 0.0 });
+            items.push(Item {
+                layer: l,
+                w: 0.0,
+                h: 0.0,
+            });
             up.push(Vec::new());
             down.push(Vec::new());
             path.push(items.len() - 1);
@@ -473,7 +532,13 @@ pub fn layout(f: &Function, m: &Metrics) -> Layout {
     }
 
     // Horizontal placement.
-    let sep = |a: usize, b: usize| if items[a].w == 0.0 && items[b].w == 0.0 { lane } else { m.gap_x };
+    let sep = |a: usize, b: usize| {
+        if items[a].w == 0.0 && items[b].w == 0.0 {
+            lane
+        } else {
+            m.gap_x
+        }
+    };
     let mut x = vec![0f32; items.len()];
     for l in &layers {
         let mut at = 0.0;
@@ -492,7 +557,10 @@ pub fn layout(f: &Function, m: &Metrics) -> Layout {
             .iter()
             .map(|&id| match nbrs[id].as_slice() {
                 [] => x[id],
-                ns => ns.iter().map(|&o| center(x, o)).sum::<f32>() / ns.len() as f32 - items[id].w / 2.0,
+                ns => {
+                    ns.iter().map(|&o| center(x, o)).sum::<f32>() / ns.len() as f32
+                        - items[id].w / 2.0
+                }
             })
             .collect();
         let k = ids.len();
@@ -519,19 +587,32 @@ pub fn layout(f: &Function, m: &Metrics) -> Layout {
 
     // Back-edge lanes, the widest span outermost.
     let mut back_edges: Vec<usize> = (0..edges.len()).filter(|&e| chain[e].is_none()).collect();
-    back_edges.sort_by_key(|&e| (std::cmp::Reverse(layer[edges[e].0] - layer[edges[e].1].min(layer[edges[e].0])), e));
+    back_edges.sort_by_key(|&e| {
+        (
+            std::cmp::Reverse(layer[edges[e].0] - layer[edges[e].1].min(layer[edges[e].0])),
+            e,
+        )
+    });
     let mut lane_x = vec![0f32; edges.len()];
     for (k, &e) in back_edges.iter().enumerate() {
         lane_x[e] = (k + 1) as f32 * lane;
     }
     let min_x = x.iter().copied().fold(f32::INFINITY, f32::min);
-    let shift = if back_edges.is_empty() { -min_x } else { (back_edges.len() + 1) as f32 * lane - min_x };
+    let shift = if back_edges.is_empty() {
+        -min_x
+    } else {
+        (back_edges.len() + 1) as f32 * lane - min_x
+    };
     for v in &mut x {
         *v += shift;
     }
 
     // Vertical placement: layers top-aligned in bands, edges run in the middle of the gaps.
-    let top = if back_edges.is_empty() { 0.0 } else { m.gap_y / 2.0 };
+    let top = if back_edges.is_empty() {
+        0.0
+    } else {
+        m.gap_y / 2.0
+    };
     let mut band_y = vec![0f32; layers_n];
     let mut band_h = vec![0f32; layers_n];
     for it in &items {
@@ -564,7 +645,10 @@ pub fn layout(f: &Function, m: &Metrics) -> Layout {
     let mut port_out = vec![0f32; edges.len()];
     let mut port_in = vec![0f32; edges.len()];
     for b in 0..n {
-        for (list, ports) in [(&mut leave[b], &mut port_out), (&mut enter[b], &mut port_in)] {
+        for (list, ports) in [
+            (&mut leave[b], &mut port_out),
+            (&mut enter[b], &mut port_in),
+        ] {
             list.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
             for (rank, &(_, e)) in list.iter().enumerate() {
                 ports[e] = x[b] + items[b].w * (rank + 1) as f32 / (list.len() + 1) as f32;
@@ -582,7 +666,11 @@ pub fn layout(f: &Function, m: &Metrics) -> Layout {
                     let mut cur = port_out[e];
                     for (i, w) in path.windows(2).enumerate() {
                         let ym = below(items[w[0]].layer);
-                        let next = if i + 2 == path.len() { port_in[e] } else { center(&x, w[1]) };
+                        let next = if i + 2 == path.len() {
+                            port_in[e]
+                        } else {
+                            center(&x, w[1])
+                        };
                         pts.push((cur, ym));
                         pts.push((next, ym));
                         cur = next;
@@ -599,15 +687,42 @@ pub fn layout(f: &Function, m: &Metrics) -> Layout {
                 }
             }
             pts.push((port_in[e], y_of(b)));
-            EdgePath { from: a, to: b, kind, points: simplify(pts) }
+            EdgePath {
+                from: a,
+                to: b,
+                kind,
+                points: simplify(pts),
+            }
         })
         .collect();
 
-    let nodes: Vec<NodePos> =
-        (0..n).map(|b| NodePos { block: b, x: x[b], y: y_of(b), w: items[b].w, h: items[b].h }).collect();
-    let width = items.iter().enumerate().map(|(id, it)| x[id] + it.w).fold(0.0, f32::max);
-    let height = band_y[layers_n - 1] + band_h[layers_n - 1] + if back_edges.is_empty() { 0.0 } else { m.gap_y / 2.0 };
-    Layout { nodes, edges: paths, width, height }
+    let nodes: Vec<NodePos> = (0..n)
+        .map(|b| NodePos {
+            block: b,
+            x: x[b],
+            y: y_of(b),
+            w: items[b].w,
+            h: items[b].h,
+        })
+        .collect();
+    let width = items
+        .iter()
+        .enumerate()
+        .map(|(id, it)| x[id] + it.w)
+        .fold(0.0, f32::max);
+    let height = band_y[layers_n - 1]
+        + band_h[layers_n - 1]
+        + if back_edges.is_empty() {
+            0.0
+        } else {
+            m.gap_y / 2.0
+        };
+    Layout {
+        nodes,
+        edges: paths,
+        width,
+        height,
+    }
 }
 
 /// Widest line of `block`, in characters.

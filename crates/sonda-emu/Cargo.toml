@@ -3,12 +3,13 @@ name = "sonda-emu"
 description = "sonda's emulator: runs functions of a sonda-core Binary on Unicorn with a small libc model"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
 sonda-core = { path = "../sonda-core" }
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
-object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std"] }
-thiserror = "2.0.21"
+iced-x86.workspace = true
+object.workspace = true
+thiserror.workspace = true
 unicorn-engine.workspace = true

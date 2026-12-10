@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use gpui::{HighlightStyle, Rgba, rgb_to_hsla};
+use gpui::{HighlightStyle, Hsla, Rgba};
 
 use crate::theme::{Theme, weight};
 
@@ -42,7 +42,7 @@ impl Role {
 
     pub fn style(self, t: &Theme) -> HighlightStyle {
         HighlightStyle {
-            color: Some(rgb_to_hsla(self.color(t))),
+            color: Some(Hsla::from(self.color(t))),
             font_weight: match self {
                 Role::Flow => Some(weight::MEDIUM),
                 Role::Keyword => Some(weight::STRONG),
@@ -63,8 +63,8 @@ pub fn is_flow(mnemonic: &str) -> bool {
 
 fn is_register(word: &str) -> bool {
     const BASE: &[&str] = &[
-        "ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "ip", "al", "bl", "cl", "dl", "ah", "bh", "ch",
-        "dh", "sil", "dil", "bpl", "spl",
+        "ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "ip", "al", "bl", "cl", "dl", "ah", "bh",
+        "ch", "dh", "sil", "dil", "bpl", "spl",
     ];
     let w = word.trim_start_matches(['r', 'e']);
     BASE.contains(&word)
@@ -73,7 +73,10 @@ fn is_register(word: &str) -> bool {
             let n = n.trim_end_matches(['d', 'w', 'b']);
             matches!(n.parse::<u8>(), Ok(8..=15))
         })
-        || word.strip_prefix("xmm").or_else(|| word.strip_prefix("ymm")).is_some_and(|n| n.parse::<u8>().is_ok())
+        || word
+            .strip_prefix("xmm")
+            .or_else(|| word.strip_prefix("ymm"))
+            .is_some_and(|n| n.parse::<u8>().is_ok())
         || matches!(word, "cs" | "ds" | "es" | "fs" | "gs" | "ss")
         || is_a64_register(word)
 }
@@ -136,9 +139,9 @@ const KEYWORDS: &[&str] = &[
     "default", "true", "false", "sizeof",
 ];
 const TYPES: &[&str] = &[
-    "void", "char", "short", "int", "long", "unsigned", "signed", "float", "double", "bool", "const",
-    "struct", "union", "enum", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t",
-    "int32_t", "int64_t", "size_t",
+    "void", "char", "short", "int", "long", "unsigned", "signed", "float", "double", "bool",
+    "const", "struct", "union", "enum", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t",
+    "int16_t", "int32_t", "int64_t", "size_t",
 ];
 
 /// Spans of one pseudocode line.
@@ -163,7 +166,8 @@ pub fn pseudocode(line: &str, symbol: &impl Fn(&str) -> Option<Role>) -> Spans {
         if strings.iter().any(|s| s.contains(&r.start)) {
             return;
         }
-        let local = w.len() > 1 && w.starts_with(['a', 'v']) && w[1..].bytes().all(|b| b.is_ascii_digit());
+        let local =
+            w.len() > 1 && w.starts_with(['a', 'v']) && w[1..].bytes().all(|b| b.is_ascii_digit());
         let role = if KEYWORDS.contains(&w) {
             Role::Keyword
         } else if TYPES.contains(&w) {
@@ -210,7 +214,10 @@ mod tests {
     }
 
     fn roles(spans: &Spans, s: &str) -> Vec<(String, Role)> {
-        spans.iter().map(|(r, role)| (s[r.clone()].to_owned(), *role)).collect()
+        spans
+            .iter()
+            .map(|(r, role)| (s[r.clone()].to_owned(), *role))
+            .collect()
     }
 
     #[test]
@@ -220,11 +227,21 @@ mod tests {
         operands(ops, 0, &sym, &mut out);
         assert_eq!(
             roles(&out, ops),
-            [("rdi".into(), Role::Register), ("fs".into(), Role::Register), ("0x28".into(), Role::Number)]
+            [
+                ("rdi".into(), Role::Register),
+                ("fs".into(), Role::Register),
+                ("0x28".into(), Role::Number)
+            ]
         );
         let mut out = Spans::new();
         operands("r12d,strlen", 0, &sym, &mut out);
-        assert_eq!(roles(&out, "r12d,strlen"), [("r12d".into(), Role::Register), ("strlen".into(), Role::Import)]);
+        assert_eq!(
+            roles(&out, "r12d,strlen"),
+            [
+                ("r12d".into(), Role::Register),
+                ("strlen".into(), Role::Import)
+            ]
+        );
         let ops = "QWORD PTR [setlocale@got]";
         let mut out = Spans::new();
         operands(ops, 0, &sym, &mut out);
@@ -233,7 +250,11 @@ mod tests {
 
     #[test]
     fn flow_mnemonics() {
-        assert!(["call", "ret", "jmp", "je", "jne", "jbe"].iter().all(|m| is_flow(m)));
+        assert!(
+            ["call", "ret", "jmp", "je", "jne", "jbe"]
+                .iter()
+                .all(|m| is_flow(m))
+        );
         assert!(!["mov", "push", "test"].iter().any(|m| is_flow(m)));
     }
 
@@ -255,6 +276,10 @@ mod tests {
         assert!(r.contains(&("strlen".into(), Role::Import)));
         assert!(r.contains(&("0x13".into(), Role::Number)));
         assert!(r.contains(&("\"a0 x\"".into(), Role::String)));
-        assert_eq!(r.iter().filter(|(_, role)| *role == Role::Local).count(), 1, "a0 inside the string is not a local");
+        assert_eq!(
+            r.iter().filter(|(_, role)| *role == Role::Local).count(),
+            1,
+            "a0 inside the string is not a local"
+        );
     }
 }

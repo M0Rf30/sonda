@@ -41,7 +41,14 @@ static X86_64: Isa = Isa {
         ("rsp", RSP), ("r8", R8), ("r9", R9), ("r10", R10), ("r11", R11), ("r12", R12), ("r13", R13), ("r14", R14),
         ("r15", R15)],
     extra: regs![X86: ("rip", RIP), ("eflags", EFLAGS)],
-    args: &[X86::RDI as i32, X86::RSI as i32, X86::RDX as i32, X86::RCX as i32, X86::R8 as i32, X86::R9 as i32],
+    args: &[
+        X86::RDI as i32,
+        X86::RSI as i32,
+        X86::RDX as i32,
+        X86::RCX as i32,
+        X86::R8 as i32,
+        X86::R9 as i32,
+    ],
     ret: X86::RAX as i32,
     sp: X86::RSP as i32,
     pc: X86::RIP as i32,
@@ -63,7 +70,16 @@ static AARCH64: Isa = Isa {
         ("x30", X30), ("sp", SP),
     ],
     extra: regs![A64: ("pc", PC), ("nzcv", NZCV)],
-    args: &[A64::X0 as i32, A64::X1 as i32, A64::X2 as i32, A64::X3 as i32, A64::X4 as i32, A64::X5 as i32, A64::X6 as i32, A64::X7 as i32],
+    args: &[
+        A64::X0 as i32,
+        A64::X1 as i32,
+        A64::X2 as i32,
+        A64::X3 as i32,
+        A64::X4 as i32,
+        A64::X5 as i32,
+        A64::X6 as i32,
+        A64::X7 as i32,
+    ],
     ret: A64::X0 as i32,
     sp: A64::SP as i32,
     pc: A64::PC as i32,
@@ -87,6 +103,10 @@ impl Isa {
 
     /// Register (`gprs` then `extra`) by its name.
     pub(crate) fn reg(&self, name: &str) -> Option<i32> {
-        self.gprs.iter().chain(self.extra).find(|(n, _)| *n == name).map(|&(_, r)| r)
+        self.gprs
+            .iter()
+            .chain(self.extra)
+            .find(|(n, _)| *n == name)
+            .map(|&(_, r)| r)
     }
 }

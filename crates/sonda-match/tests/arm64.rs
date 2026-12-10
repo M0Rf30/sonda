@@ -123,10 +123,15 @@ mod emu {
     use super::*;
 
     fn inputs() -> Vec<Vec<Arg>> {
-        ["", "a", "alice", "The quick brown fox jumps over the lazy dog"]
-            .iter()
-            .map(|s| vec![Arg::cstr(s)])
-            .collect()
+        [
+            "",
+            "a",
+            "alice",
+            "The quick brown fox jumps over the lazy dog",
+        ]
+        .iter()
+        .map(|s| vec![Arg::cstr(s)])
+        .collect()
     }
 
     #[test]
@@ -147,7 +152,10 @@ mod emu {
         let src = function_source("checksum").replace("(h << 5) + h", "(h << 3) + h");
         let cand = compile(&src, &opts("checksum")).unwrap();
         let rows = equivalent(&bin, 0x9c0, &cand, "checksum", &inputs()).unwrap();
-        assert!(rows[0].agrees(), "the empty string returns the seed either way");
+        assert!(
+            rows[0].agrees(),
+            "the empty string returns the seed either way"
+        );
         assert!(rows[1..].iter().all(|r| !r.agrees()), "{rows:?}");
     }
 
@@ -168,7 +176,8 @@ mod emu {
             vec![Arg::cstr("alice"), Arg::cstr("ZZZZ-ZZZZ-ZZZZ-ZZZZ")],
         ];
         let rows =
-            sonda_match::equivalent_with_names(&bin, 0xaa0, &cand, "verify", &cases, &named(&an)).unwrap();
+            sonda_match::equivalent_with_names(&bin, 0xaa0, &cand, "verify", &cases, &named(&an))
+                .unwrap();
         assert!(rows.iter().all(|r| r.agrees()), "{rows:?}");
         let rets: Vec<i32> = rows.iter().map(|r| r.orig_ret as i32).collect();
         assert_eq!(rets, [-1, -3]);

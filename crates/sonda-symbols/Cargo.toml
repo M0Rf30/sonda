@@ -3,22 +3,25 @@ name = "sonda-symbols"
 description = "sonda's symbol sources: ELF symtab, local and debuginfod debug files with DWARF prototypes, WARP signatures"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
 [dependencies]
 sonda-core = { path = "../sonda-core" }
-object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "std", "compression"] }
-gimli = { version = "0.34.0", default-features = false, features = ["read", "std"] }
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+object = { workspace = true, features = ["compression"] }
+gimli.workspace = true
+iced-x86 = { workspace = true, features = ["instr_info"] }
 cpp_demangle = "0.6.0"
 rustc-demangle = "0.1.28"
-ureq = "3.6"
+ureq.workspace = true
+tempfile.workspace = true
 # Vector35's reference implementation of the WARP file format; it is not published on crates.io
 # (`warp` there is an unrelated web framework). Cargo needs `net.git-fetch-with-cli` (set in
 # `.cargo/config.toml`) to resolve the crate's optional git build-dependency.
 warp = { git = "https://github.com/Vector35/warp", rev = "c9cfe5b7a07acaccb0d9b294c0ac68741c559e94" }
 log.workspace = true
-thiserror = "2.0.21"
+thiserror.workspace = true
 
 [dev-dependencies]
+object = { workspace = true, features = ["write"] }

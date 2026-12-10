@@ -11,7 +11,7 @@ sdk: org.freedesktop.Sdk
 command: sonda
 
 finish-args:
-  # Window system: gpui-ce renders through Vulkan on Wayland, with an X11 fallback.
+  # Window system: gpui renders through Vulkan on Wayland, with an X11 fallback.
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
@@ -21,9 +21,14 @@ finish-args:
   # Debuginfod: symbol and debug info lookups for the opened binary (DEBUGINFOD_URLS, else
   # the elfutils public server).
   - --share=network
-  # Binaries are opened from anywhere under the home folder; patched copies (`<file>.patched`)
-  # and per-file match sources (`<file>.sonda/`) are written next to them. Files elsewhere
-  # open through the file chooser portal, read-write only for the chosen file.
+  # Why the home folder and not just the file chooser portal: saving a patch writes
+  # `<file>.patched` next to the opened binary, and match sources live in `<file>.sonda/`. The
+  # portal hands over one file, not its folder, so those writes (and running a binary that sits
+  # in a project directory next to its libraries) would fail outside the home folder. Files
+  # elsewhere still open through the portal, read-only in effect. Narrow this once sonda keeps its
+  # patched copies and match sources under XDG data instead of beside the input.
+  # Local debug files (`/usr/lib/debug/.build-id`) are read from the runtime's own tree: the host's
+  # is not visible in the sandbox, so debug info for host libraries comes from debuginfod.
   - --filesystem=home
 
 modules:

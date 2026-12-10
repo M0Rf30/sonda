@@ -49,12 +49,17 @@ impl Arch {
 /// bytes) is an [`Error::Patch`].
 pub fn fit_patch(arch: Arch, replaced: usize, new: &[u8]) -> Result<Vec<u8>> {
     if new.len() > replaced {
-        return Err(Error::PatchOverflow { overflow: new.len() - replaced });
+        return Err(Error::PatchOverflow {
+            overflow: new.len() - replaced,
+        });
     }
     let nop = arch.nop();
     let padding = replaced - new.len();
     if !padding.is_multiple_of(nop.len()) {
-        return Err(Error::Patch(format!("{padding} byte(s) of padding is not a whole number of {}-byte NOPs", nop.len())));
+        return Err(Error::Patch(format!(
+            "{padding} byte(s) of padding is not a whole number of {}-byte NOPs",
+            nop.len()
+        )));
     }
     let mut out = Vec::with_capacity(replaced);
     out.extend_from_slice(new);
@@ -72,10 +77,17 @@ impl Binary {
         if bytes.is_empty() {
             return Err(Error::Patch("no bytes".into()));
         }
-        let end = addr.checked_add(bytes.len() as u64).ok_or_else(|| Error::Patch(format!("{addr:#x} out of range")))?;
-        let section = self.section_at(addr).ok_or_else(|| Error::Patch(format!("{addr:#x} is not in a section")))?;
+        let end = addr
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| Error::Patch(format!("{addr:#x} out of range")))?;
+        let section = self
+            .section_at(addr)
+            .ok_or_else(|| Error::Patch(format!("{addr:#x} is not in a section")))?;
         let Some((file_off, file_len)) = section.file_range else {
-            return Err(Error::Patch(format!("{addr:#x} is in {}, which has no file data", section.name)));
+            return Err(Error::Patch(format!(
+                "{addr:#x} is in {}, which has no file data",
+                section.name
+            )));
         };
         if end > section.addr + file_len {
             return Err(Error::Patch(format!(
@@ -88,9 +100,15 @@ impl Binary {
 
         // Merge with every patch the new range overlaps (touching ones stay separate).
         let first = self.patches.partition_point(|p| p.end() <= addr);
-        let last = first + self.patches[first..].iter().take_while(|p| p.addr < end).count();
+        let last = first
+            + self.patches[first..]
+                .iter()
+                .take_while(|p| p.addr < end)
+                .count();
         let start = self.patches.get(first).map_or(addr, |p| p.addr.min(addr));
-        let stop = self.patches[first..last].last().map_or(end, |p| p.end().max(end));
+        let stop = self.patches[first..last]
+            .last()
+            .map_or(end, |p| p.end().max(end));
         let base = off - (addr - start) as usize;
         let span = base..base + (stop - start) as usize;
 
@@ -100,7 +118,11 @@ impl Binary {
             old[at..at + p.old.len()].copy_from_slice(&p.old);
         }
         self.data[off..off + bytes.len()].copy_from_slice(bytes);
-        let patch = Patch { addr: start, old, new: self.data[span].to_vec() };
+        let patch = Patch {
+            addr: start,
+            old,
+            new: self.data[span].to_vec(),
+        };
         self.patches.splice(first..last, [patch.clone()]);
         Ok(patch)
     }
@@ -109,11 +131,16 @@ impl Binary {
     /// `bytes`, padding with NOPs when the new code is shorter. Longer code is an
     /// [`Error::PatchOverflow`]; pass more following instructions to make room.
     pub fn patch_insns(&mut self, insns: &[Insn], bytes: &[u8]) -> Result<Patch> {
-        let first = insns.first().ok_or_else(|| Error::Patch("no instructions to replace".into()))?;
+        let first = insns
+            .first()
+            .ok_or_else(|| Error::Patch("no instructions to replace".into()))?;
         let mut next = first.addr;
         for i in insns {
             if i.addr != next {
-                return Err(Error::Patch(format!("instructions are not consecutive at {:#x}", i.addr)));
+                return Err(Error::Patch(format!(
+                    "instructions are not consecutive at {:#x}",
+                    i.addr
+                )));
             }
             next = i.end();
         }
@@ -130,21 +157,47 @@ impl Binary {
     pub fn revert(&mut self, addr: u64) -> Option<Patch> {
         let ix = self.patches.iter().position(|p| p.contains(addr))?;
         let patch = self.patches.remove(ix);
-        let off = self.file_offset(patch.addr).expect("patched addresses stay file-backed");
+        let off = self
+            .file_offset(patch.addr)
+            .expect("patched addresses stay file-backed");
         self.data[off..off + patch.old.len()].copy_from_slice(&patch.old);
         Some(patch)
     }
 
-    /// Writes the (patched) file to `path`; a newly created file gets executable permissions.
+    /// Writes the (patched) file to `path`, replacing it atomically: the bytes go to a temporary
+    /// file next to `path`, which then takes its place, so a failed write leaves the old file
+    /// intact. The result keeps the permissions of the file it replaces; a new file is executable.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
-        let io = |source| Error::Io { path: path.display().to_string(), source };
+        let io = |source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| io(std::io::ErrorKind::InvalidInput.into()))?;
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".sonda-{}.tmp", std::process::id()));
+        let tmp = path.with_file_name(tmp_name);
+
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o755);
-        let mut file = opts.open(path).map_err(io)?;
-        file.write_all(&self.data).map_err(io)
+        let write = || -> std::io::Result<()> {
+            let mut file = opts.open(&tmp)?;
+            file.write_all(&self.data)?;
+            if let Ok(old) = std::fs::metadata(path) {
+                file.set_permissions(old.permissions())?;
+            }
+            file.sync_all()?;
+            std::fs::rename(&tmp, path)
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            io(e)
+        })
     }
 
     fn file_offset(&self, addr: u64) -> Option<usize> {

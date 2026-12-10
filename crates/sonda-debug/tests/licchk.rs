@@ -15,7 +15,12 @@ fn start(user: &str) -> Debugger {
 }
 
 fn reg(d: &Debugger, name: &str) -> u64 {
-    d.regs().unwrap().into_iter().find(|(n, _)| *n == name).unwrap().1
+    d.regs()
+        .unwrap()
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .unwrap()
+        .1
 }
 
 #[test]
@@ -59,7 +64,10 @@ fn step_over_call_then_run_to_exit() {
     assert_eq!(reg(&d, "rax"), 0, "parse_key succeeded");
     assert_eq!(d.cont().unwrap(), Event::Exited(1));
     let (out, err) = d.take_output().unwrap();
-    assert!(out.contains("invalid key (-4)"), "stdout={out:?} stderr={err:?}");
+    assert!(
+        out.contains("invalid key (-4)"),
+        "stdout={out:?} stderr={err:?}"
+    );
     assert!(d.regs().is_err());
 }
 
@@ -126,7 +134,12 @@ fn stdin_is_fed_and_signals_are_reported() {
 #[test]
 fn interrupt_stops_a_running_debuggee() {
     let d = std::sync::Arc::new(
-        Debugger::spawn("/bin/sh", &["-c".into(), "while :; do :; done".into()], None).unwrap(),
+        Debugger::spawn(
+            "/bin/sh",
+            &["-c".into(), "while :; do :; done".into()],
+            None,
+        )
+        .unwrap(),
     );
     let d2 = d.clone();
     let t = std::thread::spawn(move || d2.cont().unwrap());

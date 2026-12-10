@@ -1,7 +1,7 @@
 /* ─────────────────────────────────────────────────────────────────────────
  * design/system/sonda/tokens.css
  *
- * sonda: disassembler, decompiler (Kuna) and debugger on gpui-ce.
+ * sonda: disassembler, decompiler (Kuna) and debugger on gpui.
  * Derived from OpenDesign's linear-app package: luminance stepping instead
  * of shadows, whisper borders, Inter at 400/510/590, one indigo-violet
  * accent. Adapted for a dense, keyboard-first desktop tool:
@@ -10,7 +10,7 @@
  *     in debugger state (pc, breakpoint), never in decoration;
  *   - two themes, same roles: dark (default) and light.
  *
- * These names are the contract for the gpui-ce theme struct (one field per
+ * These names are the contract for the gpui theme struct (one field per
  * custom property, same name in snake_case).
  * ─────────────────────────────────────────────────────────────────── */
 
