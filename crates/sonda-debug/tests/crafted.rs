@@ -106,7 +106,7 @@ fn reg(d: &Debugger, name: &str) -> u64 {
 
 /// `f(n)` calls itself `n` times deep; `main` calls `f(3)`. Returns the path and the address of the
 /// recursive `call` (whose return address is `+5`, also the `ret`) and the address after `main`'s call.
-fn recursion() -> (PathBuf, u64, u64) {
+fn recursion(name: &str) -> (PathBuf, u64, u64) {
     let mut a = Asm::default();
     a.bytes(&[0x85, 0xff]); // f: test edi, edi
     let done = a.jcc(0x74); // jz done
@@ -121,7 +121,7 @@ fn recursion() -> (PathBuf, u64, u64) {
     let after = a.here();
     a.exit_group();
     (
-        write_elf("recursion", main, &a.0),
+        write_elf(name, main, &a.0),
         a.addr(site),
         a.addr(after),
     )
@@ -129,7 +129,7 @@ fn recursion() -> (PathBuf, u64, u64) {
 
 #[test]
 fn step_over_survives_recursion_through_the_call_site() {
-    let (path, site, _) = recursion();
+    let (path, site, _) = recursion("step-over-recursion");
     let d = Debugger::spawn(&path, &[], None).unwrap();
     d.add_breakpoint(site).unwrap();
     // First arrival: f(3), about to call f(2), which calls f(1), f(0) through the same site.
@@ -145,7 +145,7 @@ fn step_over_survives_recursion_through_the_call_site() {
 
 #[test]
 fn finish_survives_recursion_through_the_call_site() {
-    let (path, site, after) = recursion();
+    let (path, site, after) = recursion("finish-recursion");
     let d = Debugger::spawn(&path, &[], None).unwrap();
     d.add_breakpoint(site).unwrap();
     assert_eq!(d.cont().unwrap(), Event::Breakpoint(site));
