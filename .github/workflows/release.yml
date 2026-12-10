@@ -17,7 +17,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Native libraries needed by gpui (xkbcommon, Wayland,
+  # Native libraries needed by gpui (xkbcommon incl. the X11 flavour, Wayland, XCB,
   # fontconfig, EGL/GLES headers; Vulkan itself is dlopen()ed at runtime), plus cmake and a C++
   # compiler for unicorn-engine and keystone (libclang for the bindgen of the former), and gcc/binutils for the tests that compile and
   # inspect C. Per gpui's SETUP.md, Ubuntu 24.04.

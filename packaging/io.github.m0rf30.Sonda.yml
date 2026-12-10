@@ -11,8 +11,9 @@ sdk: org.freedesktop.Sdk
 command: sonda
 
 finish-args:
-  # Window system: gpui renders through Vulkan on Wayland (its x11 feature needs zed-xim 0.3.0, not on crates.io).
+  # Window system: gpui renders through Vulkan on Wayland, with an X11 fallback.
   - --socket=wayland
+  - --socket=fallback-x11
   - --share=ipc
   - --device=dri
   # Debugger: ptrace of the programs sonda starts (and, with the host's ptrace_scope, attaches to).
