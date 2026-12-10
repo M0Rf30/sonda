@@ -1,4 +1,4 @@
-//! sonda on gpui-ce: the main workspace over sonda-core's analysis.
+//! sonda on gpui: the main workspace over sonda-core's analysis.
 //!
 //! `sonda [BINARY]`; without an argument it opens a start screen with a file chooser (Ctrl+O).
 
@@ -11,7 +11,7 @@ mod theme;
 mod tour;
 mod workbench;
 
-use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use gpui_platform::application;
 use tracing_subscriber::EnvFilter;
 
@@ -49,8 +49,8 @@ fn main() {
             app_id: Some("sonda".into()),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| cx.new(|cx| app::Root::new(initial.clone(), window, cx)))
-            .expect("open window");
+        cx.open_window(options, move |window, cx| cx.new(|cx| app::Root::new(initial.clone(), window, cx)))
+            .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

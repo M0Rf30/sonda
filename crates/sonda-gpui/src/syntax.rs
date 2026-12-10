@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use gpui::{HighlightStyle, Rgba, rgb_to_hsla};
+use gpui::{HighlightStyle, Hsla, Rgba};
 
 use crate::theme::{Theme, weight};
 
@@ -42,7 +42,7 @@ impl Role {
 
     pub fn style(self, t: &Theme) -> HighlightStyle {
         HighlightStyle {
-            color: Some(rgb_to_hsla(self.color(t))),
+            color: Some(Hsla::from(self.color(t))),
             font_weight: match self {
                 Role::Flow => Some(weight::MEDIUM),
                 Role::Keyword => Some(weight::STRONG),

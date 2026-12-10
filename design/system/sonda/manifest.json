@@ -3,7 +3,7 @@
   "id": "sonda",
   "name": "sonda",
   "category": "Developer Tools",
-  "description": "Disassembler, decompiler (Kuna) and debugger on gpui-ce. Dark-native and light themes derived from linear-app: achromatic chrome, colour reserved for code roles and debugger state.",
+  "description": "Disassembler, decompiler (Kuna) and debugger on gpui. Dark-native and light themes derived from linear-app: achromatic chrome, colour reserved for code roles and debugger state.",
   "source": {
     "type": "local",
     "path": "design/system/sonda"

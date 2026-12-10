@@ -9,9 +9,7 @@ use gpui::{App, FontFeatures, FontWeight, Global, Rgba, Styled, rgb};
 
 /// `rgba(r, g, b, alpha)` from CSS, with the channels as one `0xRRGGBB`.
 fn rgba(hex: u32, alpha: f32) -> Rgba {
-    let mut c = rgb(hex);
-    c.alpha = alpha;
-    c
+    rgb(hex).alpha(alpha)
 }
 
 macro_rules! tokens {
@@ -379,7 +377,7 @@ mod tests {
         let args = value.strip_prefix("rgba(")?.strip_suffix(')')?;
         let p: Vec<f32> = args.split(',').map(|a| a.trim().parse().ok()).collect::<Option<_>>()?;
         let mut c = rgb(((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32);
-        c.alpha = p[3];
+        c.a = p[3];
         Some(c)
     }
 
@@ -389,10 +387,10 @@ mod tests {
             let css = parse_color(raw, vars).unwrap_or_else(|| panic!("{label}: cannot parse --{name}: {raw}"));
             let close = |a: f32, b: f32| (a - b).abs() < 0.5 / 255.0;
             assert!(
-                close(ours.color.red, css.color.red)
-                    && close(ours.color.green, css.color.green)
-                    && close(ours.color.blue, css.color.blue)
-                    && close(ours.alpha, css.alpha),
+                close(ours.r, css.r)
+                    && close(ours.g, css.g)
+                    && close(ours.b, css.b)
+                    && close(ours.a, css.a),
                 "{label}: --{name} is {raw} in tokens.css but {ours:?} in theme.rs"
             );
         }

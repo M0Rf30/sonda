@@ -1,6 +1,6 @@
 # sonda
 
-A workbench for native binaries, written in Rust on [gpui-ce](https://crates.io/crates/gpui-ce):
+A workbench for native binaries, written in Rust on [gpui](https://crates.io/crates/gpui):
 disassembly, decompiled pseudocode, control-flow graph, emulator, patcher and a ptrace debugger in
 one window. Listing and pseudocode are linked line by line.
 
@@ -59,8 +59,8 @@ cargo run --release -p sonda-gpui -- path/to/binary     # no argument: start scr
 flatpak-builder --user --install --force-clean build packaging/io.github.m0rf30.Sonda.yml
 ```
 
-Building needs cmake and a C++ compiler (unicorn and keystone) plus the gpui-ce system libraries
-(xkbcommon, Wayland/X11, fontconfig). `cargo test --workspace` also needs `gcc` and `readelf`.
+Building needs cmake and a C++ compiler (unicorn and keystone) plus the gpui system libraries
+(xkbcommon, Wayland, fontconfig). `cargo test --workspace` also needs `gcc` and `readelf`.
 The Flatpak manifest repackages the released Linux tarballs rather than building from source.
 
 The design system is in [design/system/sonda/DESIGN.md](design/system/sonda/DESIGN.md).

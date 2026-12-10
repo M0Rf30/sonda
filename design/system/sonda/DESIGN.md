@@ -1,7 +1,7 @@
 # sonda Design System
 
 > Category: Developer Tools
-> Disassembler, decompiler (Kuna) and debugger on gpui-ce. Derived from OpenDesign's `linear-app` package: dark-native, luminance-stepped surfaces, whisper borders, one indigo-violet accent. The chrome is achromatic; colour belongs to the code and to debugger state.
+> Disassembler, decompiler (Kuna) and debugger on gpui. Derived from OpenDesign's `linear-app` package: dark-native, luminance-stepped surfaces, whisper borders, one indigo-violet accent. The chrome is achromatic; colour belongs to the code and to debugger state.
 
 ## 1. Visual Theme & Atmosphere
 
@@ -195,5 +195,5 @@ Code font scales 11–20px with ctrl +/−; the UI font follows the OS text scal
 - "Listing row: 20px, JetBrains Mono 13px. Gutter 14px, address `--syn-addr` `.text:0000000000001380`, mnemonic at column 8ch in `--syn-text`, `call` in `--syn-flow` weight 510, target `sub_1280` in `--syn-name`, comment `; XREF` in `--syn-comment`."
 - "Command palette: 640px wide, `--surface-2`, radius 12px, `--elev-popover`, input 15px Inter, results 26px rows with a kind badge, the name, the address in mono `--meta`, and the shortcut as kbd on the right."
 
-### gpui-ce mapping
+### gpui mapping
 Implemented in `crates/sonda-gpui/src/theme.rs`. Each colour custom property becomes a field of the `Theme` struct (`--syn-name` → `theme.syn_name: Rgba`), set as a gpui global and read with `cx.theme()`. Px metrics live in `theme::metric` (`--row-code` → `metric::ROW_CODE`), weights in `theme::weight`, and `--mono-features` in the `.mono()` style helper. `cargo test` parses this package's `tokens.css` and fails when a colour or metric differs from the Rust values, so change both together. Rows map to `uniform_list` item heights (`--row-code`, `--row-list`). Inter and JetBrains Mono are embedded with `cx.text_system().add_fonts` (`crates/sonda-gpui/assets/fonts`, OFL).

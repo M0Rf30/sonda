@@ -1,6 +1,6 @@
 [package]
 name = "sonda-gpui"
-description = "sonda on gpui-ce: the workbench over sonda-core and Kuna"
+description = "sonda on gpui: the workbench over sonda-core and Kuna"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
