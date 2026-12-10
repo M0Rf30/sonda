@@ -37,6 +37,9 @@ pub enum Error {
     Arg(String),
     #[error("cannot lay out the binary: {0}")]
     Layout(String),
+    /// A read of guest memory that is unmapped.
+    #[error("guest memory: {0}")]
+    Memory(String),
     /// A stepping call on an emulator that is not started or already ran to its end.
     #[error("no function is running; call start() first")]
     NotRunning,
@@ -77,6 +80,10 @@ const DEFAULT_BUDGET: u64 = 1_000_000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TRACE_CAP: usize = 100_000;
 const DEFAULT_STEP_CAP: usize = 100_000;
+/// Longest stdout (and, separately, stderr) kept per run; later output is dropped.
+const MAX_OUTPUT: usize = 1 << 20;
+/// Most bytes one [`Emulator::read`] returns: the heap's size, as no mapped region is larger.
+const MAX_READ: usize = HEAP_SIZE as usize;
 /// Longest memory write kept per [`Step::mem`] entry.
 const MAX_STEP_MEM: u64 = 4096;
 /// An integer/pointer argument of the C ABI.
@@ -114,18 +121,26 @@ impl Arg {
         let t = text.trim();
         let bad = |m: &str| Error::Arg(format!("{m}: {t}"));
         if let Some(body) = t.strip_prefix('"') {
-            let body = body.strip_suffix('"').ok_or_else(|| bad("unterminated string"))?;
+            let body = body
+                .strip_suffix('"')
+                .ok_or_else(|| bad("unterminated string"))?;
             let mut out = unescape(body).map_err(|m| bad(&m))?;
             out.push(0);
             return Ok(Arg::Bytes(out));
         }
         if let Some(n) = t.strip_prefix("buf:") {
             let n = parse_u64(n.trim()).ok_or_else(|| bad("bad buffer length"))?;
-            let n = usize::try_from(n).ok().filter(|&n| n <= 64 << 20).ok_or_else(|| bad("buffer too large"))?;
+            let n = usize::try_from(n)
+                .ok()
+                .filter(|&n| n as u64 <= HEAP_SIZE)
+                .ok_or_else(|| bad("buffer larger than the emulator heap"))?;
             return Ok(Arg::buffer(n));
         }
         if let Some(h) = t.strip_prefix("hex:") {
-            let digits: Vec<u8> = h.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'_').collect();
+            let digits: Vec<u8> = h
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace() && *b != b'_')
+                .collect();
             if !digits.len().is_multiple_of(2) {
                 return Err(bad("odd number of hex digits"));
             }
@@ -138,9 +153,13 @@ impl Arg {
             return Ok(Arg::Bytes(bytes));
         }
         if let Some(neg) = t.strip_prefix('-') {
-            return parse_u64(neg).map(|v| Arg::Int(v.wrapping_neg())).ok_or_else(|| bad("bad integer"));
+            return parse_u64(neg)
+                .map(|v| Arg::Int(v.wrapping_neg()))
+                .ok_or_else(|| bad("bad integer"));
         }
-        parse_u64(t).map(Arg::Int).ok_or_else(|| bad("expected integer, \"string\", buf:N or hex:..."))
+        parse_u64(t)
+            .map(Arg::Int)
+            .ok_or_else(|| bad("expected integer, \"string\", buf:N or hex:..."))
     }
 }
 
@@ -176,7 +195,11 @@ fn unescape(s: &str) -> std::result::Result<Vec<u8>, String> {
             b'e' => 27,
             b'\\' | b'"' | b'\'' | b'?' => c,
             b'x' => {
-                let digits: Vec<u32> = b[i..].iter().take(2).map_while(|&d| (d as char).to_digit(16)).collect();
+                let digits: Vec<u32> = b[i..]
+                    .iter()
+                    .take(2)
+                    .map_while(|&d| (d as char).to_digit(16))
+                    .collect();
                 if digits.is_empty() {
                     return Err("\\x needs hex digits".into());
                 }
@@ -274,15 +297,15 @@ pub struct Run {
     /// The return register (`rax`/`x0`) when the run ended.
     pub ret: u64,
     pub stop: Stop,
-    /// Instructions executed in the binary (stub bodies excluded).
+    /// Instructions executed in the binary or in code the guest placed in the heap, stack or TLS (stub bodies excluded).
     pub insns: u64,
     /// Executed addresses in order, capped (see [`Emulator::set_trace_cap`]).
     pub trace: Vec<u64>,
     /// Sorted, merged ranges the run wrote to (data, stack, heap), including libc stub output.
     pub writes: Vec<MemWrite>,
-    /// Text the guest sent to stdout (`puts`, `printf`, `putchar`).
+    /// Text the guest sent to stdout (`puts`, `printf`, `putchar`, and the `stdout` stream), at most 1 MiB.
     pub stdout: String,
-    /// Text from `fprintf`/`fputs`: imported `FILE*` objects are not modelled, so all stream output lands here.
+    /// Text the guest sent to `stderr` or to any stream other than `stdout` (`fprintf`, `fputs`), at most 1 MiB.
     pub stderr: String,
     /// The values the arguments were passed as: pointers for [`Arg::Bytes`].
     pub args: Vec<u64>,
@@ -297,7 +320,12 @@ impl Run {
     /// The register values written by the last execution of the instruction at `addr`
     /// (empty if it never ran, was not recorded, or changed nothing).
     pub fn last_values_at(&self, addr: u64) -> Vec<(&'static str, u64)> {
-        self.steps.iter().rev().find(|s| s.addr == addr).map(|s| s.writes.clone()).unwrap_or_default()
+        self.steps
+            .iter()
+            .rev()
+            .find(|s| s.addr == addr)
+            .map(|s| s.writes.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -328,6 +356,10 @@ pub(crate) struct State {
     cur: Option<(u64, [u64; MAX_GPRS])>,
     pending_mem: Vec<(u64, u64)>,
     insn_cache: HashMap<u64, InsnInfo>,
+    /// Pages holding bytes `insn_cache` entries were decoded from; a write to one flushes the cache.
+    cached_pages: HashSet<u64>,
+    /// Heap position after the buffers [`Emulator::alloc_bytes`] returned: runs release everything above it.
+    heap_floor: u64,
     /// Shadow call stack: one frame per active call, outermost first (see [`Emulator::backtrace`]).
     frames: Vec<Frame>,
     /// Return address of a call just executed; becomes a frame at the next instruction hook.
@@ -408,10 +440,41 @@ impl State {
         false
     }
 
+    /// Appends to stdout or stderr, dropping what exceeds [`MAX_OUTPUT`].
+    pub(crate) fn emit(&mut self, to_stdout: bool, bytes: &[u8]) {
+        let buf = if to_stdout {
+            &mut self.stdout
+        } else {
+            &mut self.stderr
+        };
+        let room = MAX_OUTPUT.saturating_sub(buf.len());
+        buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+
+    /// Drops the cached instruction classes when `[addr, addr+len)` overlaps code that was decoded.
+    fn invalidate_code(&mut self, addr: u64, len: u64) {
+        if len == 0 || self.cached_pages.is_empty() {
+            return;
+        }
+        let (first, last) = (page_down(addr), page_down(addr.saturating_add(len - 1)));
+        let hit = if (last - first) / PAGE < self.cached_pages.len() as u64 {
+            (first..=last)
+                .step_by(PAGE as usize)
+                .any(|p| self.cached_pages.contains(&p))
+        } else {
+            self.cached_pages.iter().any(|p| (first..=last).contains(p))
+        };
+        if hit {
+            self.insn_cache.clear();
+            self.cached_pages.clear();
+        }
+    }
+
     pub(crate) fn note_write(&mut self, addr: u64, len: u64) {
         if len == 0 {
             return;
         }
+        self.invalidate_code(addr, len);
         if self.cur.is_some() {
             self.pending_mem.push((addr, len));
         }
@@ -458,7 +521,9 @@ fn snapshot(uc: &Uc) -> [u64; MAX_GPRS] {
 
 /// Closes the step opened by the previous instruction hook, if any.
 fn finish_step(uc: &mut Uc) {
-    let Some((addr, before)) = uc.get_data_mut().cur.take() else { return };
+    let Some((addr, before)) = uc.get_data_mut().cur.take() else {
+        return;
+    };
     let after = snapshot(uc);
     let writes = uc
         .get_data()
@@ -470,8 +535,30 @@ fn finish_step(uc: &mut Uc) {
         .map(|(&(n, _), (_, &a))| (n, a))
         .collect();
     let ranges = std::mem::take(&mut uc.get_data_mut().pending_mem);
-    let mem = ranges.into_iter().filter_map(|(a, l)| Some((a, uc.mem_read_as_vec(a, l.min(MAX_STEP_MEM) as usize).ok()?))).collect();
+    let mem = ranges
+        .into_iter()
+        .filter_map(|(a, l)| Some((a, uc.mem_read_as_vec(a, l.min(MAX_STEP_MEM) as usize).ok()?)))
+        .collect();
     uc.get_data_mut().steps.push(Step { addr, writes, mem });
+}
+
+/// Counts one executed instruction; stops the run and returns true once the budget or the deadline is exhausted.
+fn limit_hit(uc: &mut Uc) -> bool {
+    let s = uc.get_data_mut();
+    let stop = if s.insns >= s.budget {
+        Some(Stop::Budget)
+    } else if s.insns.is_multiple_of(TIMEOUT_CHECK_EVERY)
+        && s.deadline.is_some_and(|d| Instant::now() >= d)
+    {
+        Some(Stop::Timeout)
+    } else {
+        s.insns += 1;
+        None
+    };
+    let Some(stop) = stop else { return false };
+    s.stop.get_or_insert(stop);
+    let _ = uc.emu_stop();
+    true
 }
 
 /// Length and control-flow class of the instruction at `addr` (cached).
@@ -479,11 +566,16 @@ fn insn_info(uc: &mut Uc, addr: u64) -> InsnInfo {
     if let Some(&v) = uc.get_data().insn_cache.get(&addr) {
         return v;
     }
-    let other = InsnInfo { len: 1, kind: Kind::Other, indirect: false };
+    let other = InsnInfo {
+        len: 1,
+        kind: Kind::Other,
+        indirect: false,
+    };
     let v = match uc.get_data().isa.arch {
         Arch::X86_64 => {
-            let bytes =
-                uc.mem_read_as_vec(addr, 15).or_else(|_| uc.mem_read_as_vec(addr, (PAGE - (addr & (PAGE - 1))).min(15) as usize));
+            let bytes = uc.mem_read_as_vec(addr, 15).or_else(|_| {
+                uc.mem_read_as_vec(addr, (PAGE - (addr & (PAGE - 1))).min(15) as usize)
+            });
             bytes.map_or(other, |b| {
                 let insn = Decoder::with_ip(64, &b, addr, DecoderOptions::NONE).decode();
                 let flow = insn.flow_control();
@@ -494,23 +586,42 @@ fn insn_info(uc: &mut Uc, addr: u64) -> InsnInfo {
                         FlowControl::Return => Kind::Ret,
                         _ => Kind::Other,
                     },
-                    indirect: matches!(flow, FlowControl::IndirectCall | FlowControl::IndirectBranch),
+                    indirect: matches!(
+                        flow,
+                        FlowControl::IndirectCall | FlowControl::IndirectBranch
+                    ),
                 }
             })
         }
-        Arch::Aarch64 => uc.mem_read_as_vec(addr, 4).map_or(InsnInfo { len: 4, ..other }, |b| {
-            let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            let (kind, indirect) = match w {
-                _ if w & 0xfc00_0000 == 0x9400_0000 => (Kind::Call, false), // bl
-                _ if w & 0xffff_fc1f == 0xd63f_0000 || w & 0xfeff_f800 == 0xd63f_0800 => (Kind::Call, true), // blr, blra*
-                _ if w & 0xffff_fc1f == 0xd65f_0000 || w & 0xffff_fbff == 0xd65f_0bff => (Kind::Ret, false), // ret, reta*
-                _ if w & 0xffff_fc1f == 0xd61f_0000 || w & 0xfeff_f800 == 0xd61f_0800 => (Kind::Other, true), // br, bra*
-                _ => (Kind::Other, false),
-            };
-            InsnInfo { len: 4, kind, indirect }
-        }),
+        Arch::Aarch64 => uc
+            .mem_read_as_vec(addr, 4)
+            .map_or(InsnInfo { len: 4, ..other }, |b| {
+                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let (kind, indirect) = match w {
+                    _ if w & 0xfc00_0000 == 0x9400_0000 => (Kind::Call, false), // bl
+                    _ if w & 0xffff_fc1f == 0xd63f_0000 || w & 0xfeff_f800 == 0xd63f_0800 => {
+                        (Kind::Call, true)
+                    } // blr, blra*
+                    _ if w & 0xffff_fc1f == 0xd65f_0000 || w & 0xffff_fbff == 0xd65f_0bff => {
+                        (Kind::Ret, false)
+                    } // ret, reta*
+                    _ if w & 0xffff_fc1f == 0xd61f_0000 || w & 0xfeff_f800 == 0xd61f_0800 => {
+                        (Kind::Other, true)
+                    } // br, bra*
+                    _ => (Kind::Other, false),
+                };
+                InsnInfo {
+                    len: 4,
+                    kind,
+                    indirect,
+                }
+            }),
     };
-    uc.get_data_mut().insn_cache.insert(addr, v);
+    let s = uc.get_data_mut();
+    s.insn_cache.insert(addr, v);
+    s.cached_pages.insert(page_down(addr));
+    s.cached_pages
+        .insert(page_down(addr + u64::from(v.len.max(1)) - 1));
     v
 }
 
@@ -574,6 +685,8 @@ impl Emulator {
                 cur: None,
                 pending_mem: Vec::new(),
                 insn_cache: HashMap::new(),
+                cached_pages: HashSet::new(),
+                heap_floor: HEAP_BASE,
                 frames: Vec::new(),
                 pending_call: None,
                 pending_ret: false,
@@ -603,9 +716,14 @@ impl Emulator {
                 _ => merged.push((s, e)),
             }
         }
-        let (lo, hi) = (merged.first().map_or(0, |r| r.0), merged.last().map_or(0, |r| r.1));
+        let (lo, hi) = (
+            merged.first().map_or(0, |r| r.0),
+            merged.last().map_or(0, |r| r.1),
+        );
         if hi > TLS_BASE.min(HEAP_BASE) {
-            return Err(Error::Layout(format!("image ends at {hi:#x}, inside the emulator's reserved regions")));
+            return Err(Error::Layout(format!(
+                "image ends at {hi:#x}, inside the emulator's reserved regions"
+            )));
         }
         for &(s, e) in &merged {
             uc.mem_map(s, e - s, Prot::ALL)?;
@@ -668,13 +786,21 @@ impl Emulator {
             && let Some(relocs) = file.dynamic_relocations()
         {
             for (addr, reloc) in relocs {
-                let (RelocationFlags::Elf { r_type }, RelocationTarget::Symbol(idx)) = (reloc.flags(), reloc.target()) else {
+                let (RelocationFlags::Elf { r_type }, RelocationTarget::Symbol(idx)) =
+                    (reloc.flags(), reloc.target())
+                else {
                     continue;
                 };
                 if r_type != isa.copy_reloc {
                     continue;
                 }
-                let Some(name) = file.symbol_by_index(idx).ok().and_then(|s| s.name().ok().map(base_name)) else { continue };
+                let Some(name) = file
+                    .symbol_by_index(idx)
+                    .ok()
+                    .and_then(|s| s.name().ok().map(base_name))
+                else {
+                    continue;
+                };
                 let ptr = match name.as_str() {
                     "stdout" => STDOUT_FILE,
                     "stderr" => STDERR_FILE,
@@ -700,17 +826,10 @@ impl Emulator {
                 let _ = uc.emu_stop();
                 return;
             }
-            if s.insns >= s.budget {
-                s.stop.get_or_insert(Stop::Budget);
-                let _ = uc.emu_stop();
+            if limit_hit(uc) {
                 return;
             }
-            if s.insns.is_multiple_of(TIMEOUT_CHECK_EVERY) && s.deadline.is_some_and(|d| Instant::now() >= d) {
-                s.stop.get_or_insert(Stop::Timeout);
-                let _ = uc.emu_stop();
-                return;
-            }
-            s.insns += 1;
+            let s = uc.get_data_mut();
             if s.trace.len() < s.trace_cap {
                 s.trace.push(addr);
             }
@@ -734,24 +853,46 @@ impl Emulator {
                 uc.get_data_mut().cur = Some((addr, snap));
             }
         })?;
-        uc.add_code_hook(STUB_BASE + STUB_STRIDE, STUB_BASE + stub_len - 1, |uc, addr, _| {
-            let s = uc.get_data_mut();
-            s.settle(addr);
-            if s.must_stop(addr) {
-                let _ = uc.emu_stop();
-                return;
-            }
-            uc.get_data_mut().pending_indirect = None;
-            libc::dispatch(uc, addr);
-            // The stub's `ret` runs next.
-            uc.get_data_mut().pending_ret = true;
-        })?;
+        // Code the guest runs from the heap, stack or TLS counts against the same budget and timeout.
+        for (from, to) in [
+            (HEAP_BASE, TLS_BASE + TLS_SIZE - 1),
+            (STACK_TOP - STACK_SIZE, STACK_TOP - 1),
+        ] {
+            uc.add_code_hook(from, to, |uc, _, _| {
+                limit_hit(uc);
+            })?;
+        }
+        uc.add_code_hook(
+            STUB_BASE + STUB_STRIDE,
+            STUB_BASE + stub_len - 1,
+            |uc, addr, _| {
+                let s = uc.get_data_mut();
+                s.settle(addr);
+                if s.must_stop(addr) {
+                    let _ = uc.emu_stop();
+                    return;
+                }
+                uc.get_data_mut().pending_indirect = None;
+                libc::dispatch(uc, addr);
+                // The stub's `ret` runs next.
+                uc.get_data_mut().pending_ret = true;
+            },
+        )?;
         uc.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, addr, size, _| {
             uc.get_data_mut().note_write(addr, size as u64);
             true
         })?;
 
-        Ok(Self { uc, budget: DEFAULT_BUDGET, timeout: DEFAULT_TIMEOUT, trace_cap: DEFAULT_TRACE_CAP, step_cap: DEFAULT_STEP_CAP, record: false, running: false, isa })
+        Ok(Self {
+            uc,
+            budget: DEFAULT_BUDGET,
+            timeout: DEFAULT_TIMEOUT,
+            trace_cap: DEFAULT_TRACE_CAP,
+            step_cap: DEFAULT_STEP_CAP,
+            record: false,
+            running: false,
+            isa,
+        })
     }
 
     /// When a run starting now times out; none for a zero timeout.
@@ -784,20 +925,37 @@ impl Emulator {
         self.step_cap = cap;
     }
 
-    /// Copies `data` to a fresh heap buffer and returns its address.
+    /// Copies `data` to a fresh heap buffer and returns its address. The buffer stays valid across
+    /// runs; buffers made by a run itself (`malloc`, [`Arg::Bytes`]) are released when the next one starts.
     pub fn alloc_bytes(&mut self, data: &[u8]) -> Result<u64> {
+        let addr = self.place(data)?;
+        let s = self.uc.get_data_mut();
+        s.heap_floor = s.heap_next;
+        Ok(addr)
+    }
+
+    fn place(&mut self, data: &[u8]) -> Result<u64> {
         let addr = self
             .uc
             .get_data_mut()
             .alloc(data.len() as u64)
             .ok_or_else(|| Error::Layout("emulator heap exhausted".into()))?;
-        self.uc.mem_write(addr, data)?;
+        self.write(addr, data)?;
         Ok(addr)
     }
 
     /// Writes `data` to guest memory (not recorded as a run write).
     pub fn write(&mut self, addr: u64, data: &[u8]) -> Result<()> {
-        Ok(self.uc.mem_write(addr, data)?)
+        self.uc.mem_write(addr, data)?;
+        if !data.is_empty() {
+            // Unicorn keeps translated blocks of code it ran; a host write does not drop them.
+            self.uc
+                .ctl_remove_cache(addr, addr.saturating_add(data.len() as u64))?;
+            self.uc
+                .get_data_mut()
+                .invalidate_code(addr, data.len() as u64);
+        }
+        Ok(())
     }
 
     /// Resets the per-run state, copies `args` in and lays out stack and registers for `func`.
@@ -820,13 +978,16 @@ impl Emulator {
             s.stop = None;
             s.stdout.clear();
             s.stderr.clear();
+            s.heap_next = s.heap_floor;
+            let floor = s.heap_floor;
+            s.allocs.split_off(&floor);
         }
 
         let mut values = Vec::with_capacity(args.len());
         for a in args {
             values.push(match a {
                 Arg::Int(v) => *v,
-                Arg::Bytes(b) => self.alloc_bytes(b)?,
+                Arg::Bytes(b) => self.place(b)?,
             });
         }
 
@@ -867,7 +1028,8 @@ impl Emulator {
     }
 
     /// Runs the function at `func` with SysV arguments until it returns, stops, or exhausts the
-    /// budget/timeout. Memory and heap persist across calls; the stack, trace, writes and output
+    /// budget/timeout (checked every 1024 instructions). Memory persists across calls; the stack,
+    /// trace, writes, output and the heap blocks the run itself allocated (`malloc`, [`Arg::Bytes`])
     /// are per call. Faults and limits are reported in [`Run::stop`]; `Err` means the call could
     /// not be set up.
     pub fn call(&mut self, func: u64, args: &[Arg]) -> Result<Run> {
@@ -889,7 +1051,14 @@ impl Emulator {
             stop,
             insns: s.insns,
             trace: std::mem::take(&mut s.trace),
-            writes: s.writes.iter().map(|(&a, &e)| MemWrite { addr: a, len: (e - a) as usize }).collect(),
+            writes: s
+                .writes
+                .iter()
+                .map(|(&a, &e)| MemWrite {
+                    addr: a,
+                    len: (e - a) as usize,
+                })
+                .collect(),
             stdout: String::from_utf8_lossy(&s.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&s.stderr).into_owned(),
             args: values,
@@ -938,7 +1107,12 @@ impl Emulator {
     /// Runs at most `count` instructions (0 = unlimited) from the current `rip`.
     /// `until_depth`: also stop once the shadow stack is shallower than that.
     /// `skip_bp`: ignore a breakpoint on the first instruction.
-    fn resume(&mut self, count: usize, until_depth: Option<usize>, skip_bp: bool) -> Result<EmuEvent> {
+    fn resume(
+        &mut self,
+        count: usize,
+        until_depth: Option<usize>,
+        skip_bp: bool,
+    ) -> Result<EmuEvent> {
         if !self.running {
             return Err(Error::NotRunning);
         }
@@ -978,7 +1152,10 @@ impl Emulator {
                 ended(self, EmuEvent::Returned(ret))
             }
             Hit::None => match outcome {
-                Err(e) => ended(self, EmuEvent::Stopped(Stop::Fault(format!("{e} at {rip:#x}")))),
+                Err(e) => ended(
+                    self,
+                    EmuEvent::Stopped(Stop::Fault(format!("{e} at {rip:#x}"))),
+                ),
                 Ok(()) => EmuEvent::Step(rip),
             },
         })
@@ -1019,7 +1196,10 @@ impl Emulator {
     /// Sets a register by its [`regs`](Self::regs) name (`rax`..`r15`, `rip`, `eflags` on x86-64;
     /// `x0`..`x30`, `sp`, `pc`, `nzcv` on AArch64).
     pub fn set_reg(&mut self, name: &str, value: u64) -> Result<()> {
-        let reg = self.isa.reg(name).ok_or_else(|| Error::Arg(format!("unknown register {name}")))?;
+        let reg = self
+            .isa
+            .reg(name)
+            .ok_or_else(|| Error::Arg(format!("unknown register {name}")))?;
         Ok(self.uc.reg_write(reg, value)?)
     }
 
@@ -1038,7 +1218,10 @@ impl Emulator {
     /// `(stdout, stderr)` produced since [`start`](Self::start).
     pub fn output(&self) -> (String, String) {
         let s = self.uc.get_data();
-        (String::from_utf8_lossy(&s.stdout).into_owned(), String::from_utf8_lossy(&s.stderr).into_owned())
+        (
+            String::from_utf8_lossy(&s.stdout).into_owned(),
+            String::from_utf8_lossy(&s.stderr).into_owned(),
+        )
     }
 
     /// The current `pc` followed by the return addresses of the active calls, innermost first, from a
@@ -1049,24 +1232,38 @@ impl Emulator {
         v
     }
 
-    /// Reads `len` bytes of guest memory.
+    /// Reads `len` bytes of guest memory (at most 16 MiB at once).
     pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
+        if len > MAX_READ {
+            return Err(Error::Arg(format!(
+                "cannot read {len} bytes at once (limit {MAX_READ})"
+            )));
+        }
         Ok(self.uc.mem_read_as_vec(addr, len)?)
     }
 
     /// Reads the NUL-terminated string at `addr` (lossy UTF-8, at most 1 MiB).
     pub fn read_cstr(&self, addr: u64) -> Result<String> {
-        Ok(String::from_utf8_lossy(&libc::read_cstr(&self.uc, addr, 1 << 20).map_err(|s| match s {
-            Stop::Fault(m) => Error::Layout(m),
-            _ => unreachable!("read_cstr only faults"),
-        })?)
-        .into_owned())
+        Ok(
+            String::from_utf8_lossy(&libc::read_cstr(&self.uc, addr, 1 << 20).map_err(
+                |s| match s {
+                    Stop::Fault(m) => Error::Memory(m),
+                    _ => unreachable!("read_cstr only faults"),
+                },
+            )?)
+            .into_owned(),
+        )
     }
 
     /// The general-purpose registers (with the stack pointer), then the program counter and flags
     /// (`rip`, `eflags` / `pc`, `nzcv`) as they are now (after the last run).
     pub fn regs(&self) -> Vec<(&'static str, u64)> {
-        self.isa.gprs.iter().chain(self.isa.extra).map(|&(n, r)| (n, self.uc.reg_read(r).unwrap_or(0))).collect()
+        self.isa
+            .gprs
+            .iter()
+            .chain(self.isa.extra)
+            .map(|&(n, r)| (n, self.uc.reg_read(r).unwrap_or(0)))
+            .collect()
     }
 }
 
@@ -1079,7 +1276,9 @@ pub fn decoded_strings(run: &Run, emu: &Emulator) -> Vec<(u64, String)> {
     for w in &run.writes {
         let len = w.len.min(MAX_RANGE);
         // One byte past the range, so a terminator written just outside (or before) it is seen.
-        let Ok(buf) = emu.read(w.addr, len + 1).or_else(|_| emu.read(w.addr, len)) else { continue };
+        let Ok(buf) = emu.read(w.addr, len + 1).or_else(|_| emu.read(w.addr, len)) else {
+            continue;
+        };
         let mut start = None;
         for (i, &b) in buf.iter().enumerate() {
             let printable = matches!(b, 0x20..=0x7e | b'\t' | b'\n' | b'\r');
@@ -1087,7 +1286,10 @@ pub fn decoded_strings(run: &Run, emu: &Emulator) -> Vec<(u64, String)> {
                 (true, None) => start = Some(i),
                 (false, Some(s)) => {
                     if b == 0 && i - s >= MIN {
-                        out.push((w.addr + s as u64, String::from_utf8_lossy(&buf[s..i]).into_owned()));
+                        out.push((
+                            w.addr + s as u64,
+                            String::from_utf8_lossy(&buf[s..i]).into_owned(),
+                        ));
                     }
                     start = None;
                 }

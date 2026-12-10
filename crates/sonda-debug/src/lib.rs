@@ -11,11 +11,16 @@
 //! forked the tracee, so it is `!Send`. [`Debugger`] owns a dedicated tracer
 //! thread running a `Session` and can be used from any thread.
 //!
+//! Only the debuggee's main thread is controlled. Its other threads run freely: a breakpoint
+//! another thread reaches is stepped over without a stop (and is not reported), and `fork` children
+//! are released with the breakpoints removed from their copy of the code.
+//!
 //! The crate is empty on other host architectures.
 #![cfg(target_arch = "x86_64")]
 
 mod debugger;
 mod error;
+mod interrupt;
 mod session;
 
 pub use debugger::Debugger;

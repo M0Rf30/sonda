@@ -41,8 +41,16 @@ fn licchk_pseudocode_and_line_maps() {
         .find(|x| x["addr"] == 0x1380)
         .unwrap();
     for m in expected["lines"].as_array().unwrap() {
-        let addrs: Vec<u64> = m["addrs"].as_array().unwrap().iter().map(|a| a.as_u64().unwrap()).collect();
-        assert_eq!(f.addrs_for_line(m["line"].as_u64().unwrap() as usize), addrs);
+        let addrs: Vec<u64> = m["addrs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_u64().unwrap())
+            .collect();
+        assert_eq!(
+            f.addrs_for_line(m["line"].as_u64().unwrap() as usize),
+            addrs
+        );
     }
     assert_eq!(f.lines.len(), expected["lines"].as_array().unwrap().len());
 }
@@ -53,7 +61,8 @@ fn aarch64_licchk_pseudocode_and_line_maps() {
         eprintln!("skipping: kuna not found (set KUNA or add it to PATH)");
         return;
     };
-    let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../design/sample/licchk.arm64.stripped");
+    let bin =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../design/sample/licchk.arm64.stripped");
     let d = kuna.decompile_all(&bin).unwrap();
 
     let main = &d.functions[&0x800];
@@ -63,7 +72,12 @@ fn aarch64_licchk_pseudocode_and_line_maps() {
     let f = &d.functions[&0xaa0];
     assert_eq!(f.name, "sub_aa0");
     assert!(f.error.is_none());
-    let (idx, text) = f.code.lines().enumerate().find(|(_, l)| l.contains("sub_9e4(")).expect("call to sub_9e4");
+    let (idx, text) = f
+        .code
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("sub_9e4("))
+        .expect("call to sub_9e4");
     assert_eq!(f.addrs_for_line(idx + 1), [0xab4, 0xab8], "{text}");
     assert!(f.addrs_for_line(1).is_empty());
 }

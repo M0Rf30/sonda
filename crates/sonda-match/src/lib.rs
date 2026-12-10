@@ -27,6 +27,10 @@ pub enum Error {
         status: String,
         stderr: String,
     },
+    #[error("{cc} did not finish within {secs} s and was killed")]
+    Timeout { cc: String, secs: f32 },
+    #[error("{what} is over {limit_mib} MiB")]
+    TooBig { what: &'static str, limit_mib: u64 },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("no function at {0:#x}")]

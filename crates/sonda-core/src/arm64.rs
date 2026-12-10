@@ -62,7 +62,12 @@ impl Regs {
 
     /// Applies `i`, returning the address it references, if known. `relative` holds the
     /// pointers the loader stores (`RELATIVE` relocations): loading one gives its value.
-    pub fn step(&mut self, i: &Instruction, flow: Flow, relative: &BTreeMap<u64, u64>) -> Option<u64> {
+    pub fn step(
+        &mut self,
+        i: &Instruction,
+        flow: Flow,
+        relative: &BTreeMap<u64, u64>,
+    ) -> Option<u64> {
         let rd = gp(i.op_register(0));
         let known = |regs: &Self, r| gp(r).and_then(|n| regs.x[n]);
         let mut mem_ref = None;
@@ -78,14 +83,18 @@ impl Regs {
             Mnemonic::Movn => set = Some(!imm(1)),
             Mnemonic::Movk => {
                 let shift = i.shift(1).map_or(0, |(_, amount)| amount);
-                set = known(self, i.op_register(0)).map(|old| old & !(0xffff << shift) | i.immediate(1) << shift);
+                set = known(self, i.op_register(0))
+                    .map(|old| old & !(0xffff << shift) | i.immediate(1) << shift);
             }
             _ => {
                 // `adr` and literal loads; branches have a label too, but it is control flow.
                 if let Some(target) = i.label_target().filter(|_| flow == Flow::Next) {
                     mem_ref = Some(target);
-                } else if i.memory_mode() == Some(MemoryMode::Offset) && i.memory_index() == Register::None {
-                    mem_ref = known(self, i.memory_base()).map(|base| base.wrapping_add_signed(i.memory_displacement()));
+                } else if i.memory_mode() == Some(MemoryMode::Offset)
+                    && i.memory_index() == Register::None
+                {
+                    mem_ref = known(self, i.memory_base())
+                        .map(|base| base.wrapping_add_signed(i.memory_displacement()));
                     if i.mnemonic() == Mnemonic::Ldr && gp(i.op_register(0)).is_some() {
                         set = mem_ref.and_then(|slot| relative.get(&slot).copied());
                     }
@@ -118,7 +127,12 @@ pub(crate) struct Decode<'a> {
 }
 
 pub(crate) fn decode<'a>(bin: &'a Binary, bytes: &'a [u8], addr: u64) -> Decode<'a> {
-    Decode { words: bytes.as_chunks::<4>().0.iter(), ip: addr, relative: &bin.relative, regs: Regs::default() }
+    Decode {
+        words: bytes.as_chunks::<4>().0.iter(),
+        ip: addr,
+        relative: &bin.relative,
+        regs: Regs::default(),
+    }
 }
 
 impl Iterator for Decode<'_> {
@@ -129,7 +143,13 @@ impl Iterator for Decode<'_> {
         let insn = decode_word(word, self.ip, &DecoderOptions::default());
         let flow = flow_of(&insn);
         let mem_ref = self.regs.step(&insn, flow, self.relative);
-        let d = Decoded { ip: self.ip, len: 4, flow, mem_ref, raw: Raw::A64(word) };
+        let d = Decoded {
+            ip: self.ip,
+            len: 4,
+            flow,
+            mem_ref,
+            raw: Raw::A64(word),
+        };
         self.ip += 4;
         Some(d)
     }
@@ -163,7 +183,12 @@ pub(crate) fn find_main(bin: &Binary, is_start_main: impl Fn(u64) -> bool) -> Op
     let bytes = bin.bytes_at(bin.entry)?;
     let opts = DecoderOptions::default();
     let mut regs = Regs::default();
-    for (n, chunk) in bytes[..bytes.len().min(256)].as_chunks::<4>().0.iter().enumerate() {
+    for (n, chunk) in bytes[..bytes.len().min(256)]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let insn = decode_word(u32::from_le_bytes(*chunk), bin.entry + 4 * n as u64, &opts);
         let flow = flow_of(&insn);
         if let Flow::Call(target) = flow {
@@ -188,7 +213,9 @@ impl FormatterOutput for Out<'_> {
         match kind {
             FormatterTextKind::Mnemonic => self.mnemonic.push_str(text),
             FormatterTextKind::Label if self.named_labels => {
-                let name = u64::from_str_radix(text.trim_start_matches("0x"), 16).ok().and_then(|a| self.names.get(&a));
+                let name = u64::from_str_radix(text.trim_start_matches("0x"), 16)
+                    .ok()
+                    .and_then(|a| self.names.get(&a));
                 self.operands.push_str(name.map_or(text, String::as_str));
             }
             _ => self.operands.push_str(text),
@@ -203,7 +230,10 @@ pub(crate) struct Printer {
 
 impl Printer {
     pub fn new(names: Arc<BTreeMap<u64, String>>) -> Self {
-        Self { fmt: Formatter::new(), names }
+        Self {
+            fmt: Formatter::new(),
+            names,
+        }
     }
 
     pub fn insn(&self, d: &Decoded, word: u32, bytes: &[u8]) -> Insn {

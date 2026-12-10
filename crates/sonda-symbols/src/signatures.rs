@@ -20,13 +20,13 @@ use std::ops::Range;
 use std::path::Path;
 
 use ::warp::chunk::{Chunk, ChunkKind, CompressionType};
-use ::warp::r#type::Type;
-use ::warp::r#type::class::TypeClass;
 use ::warp::signature::basic_block::BasicBlockGUID;
 use ::warp::signature::chunk::SignatureChunk;
 use ::warp::signature::function::Function as WarpFn;
 use ::warp::symbol::{Symbol, SymbolClass, SymbolModifiers};
 use ::warp::target::Target;
+use ::warp::r#type::Type;
+use ::warp::r#type::class::TypeClass;
 use ::warp::{WarpFile, WarpFileHeader};
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use object::{Object, ObjectSegment};
@@ -56,7 +56,7 @@ impl Signer {
         let mut regions: Vec<Range<u64>> = object::File::parse(&*bin.data)
             .map(|f| {
                 f.segments()
-                    .map(|s| s.address()..s.address() + s.size())
+                    .map(|s| s.address()..s.address().saturating_add(s.size()))
                     .filter(|r| r.start != 0 || bin.arch == Arch::Aarch64)
                     .collect()
             })
@@ -64,14 +64,21 @@ impl Signer {
         if regions.is_empty() {
             regions = bin.sections.iter().map(|s| s.addr..s.end()).collect();
         }
-        Self { arch: bin.arch, regions }
+        Self {
+            arch: bin.arch,
+            regions,
+        }
     }
 
     fn is_relocatable(&self, addr: u64) -> bool {
         self.regions.iter().any(|r| {
             r.contains(&addr)
-                || (addr > r.end && addr > RELOCATION_THRESHOLD && addr <= r.end + RELOCATION_THRESHOLD)
-                || (addr < r.start && addr > RELOCATION_THRESHOLD && addr >= r.start.saturating_sub(RELOCATION_THRESHOLD))
+                || (addr > r.end
+                    && addr > RELOCATION_THRESHOLD
+                    && addr <= r.end.saturating_add(RELOCATION_THRESHOLD))
+                || (addr < r.start
+                    && addr > RELOCATION_THRESHOLD
+                    && addr >= r.start.saturating_sub(RELOCATION_THRESHOLD))
         })
     }
 
@@ -91,7 +98,11 @@ impl Signer {
                 self.is_relocatable(i.near_branch_target())
             }
             OpKind::Memory => {
-                let addr = if i.is_ip_rel_memory_operand() { i.ip_rel_memory_address() } else { i.memory_displacement64() };
+                let addr = if i.is_ip_rel_memory_operand() {
+                    i.ip_rel_memory_address()
+                } else {
+                    i.memory_displacement64()
+                };
                 addr != 0 && self.is_relocatable(addr)
             }
             _ => false,
@@ -140,7 +151,8 @@ impl Signer {
         let mut bytes = Vec::new();
         for insn in insns {
             if self.arch == Arch::Aarch64 {
-                let Ok(word) = <[u8; 4]>::try_from(insn.bytes.as_slice()).map(u32::from_le_bytes) else {
+                let Ok(word) = <[u8; 4]>::try_from(insn.bytes.as_slice()).map(u32::from_le_bytes)
+                else {
                     bytes.extend_from_slice(&insn.bytes);
                     continue;
                 };
@@ -154,7 +166,8 @@ impl Signer {
                 }
                 continue;
             }
-            let decoded = Decoder::with_ip(64, &insn.bytes, insn.addr, DecoderOptions::NONE).decode();
+            let decoded =
+                Decoder::with_ip(64, &insn.bytes, insn.addr, DecoderOptions::NONE).decode();
             if decoded.is_invalid() {
                 bytes.extend_from_slice(&insn.bytes);
                 continue;
@@ -195,7 +208,11 @@ impl Signer {
 
     /// GUIDs of every function of the analysis that has code, by address.
     pub fn all(&self, analysis: &Analysis) -> BTreeMap<u64, FunctionGUID> {
-        analysis.functions.iter().filter_map(|f| Some((f.addr, self.function_guid(f)?))).collect()
+        analysis
+            .functions
+            .iter()
+            .filter_map(|f| Some((f.addr, self.function_guid(f)?)))
+            .collect()
     }
 }
 
@@ -216,14 +233,20 @@ pub struct SignatureDb {
 impl SignatureDb {
     /// `source` labels matches ([`SymbolSource::Warp`]), usually the file name.
     pub fn from_bytes(source: impl Into<String>, bytes: &[u8]) -> Result<Self> {
-        let file = WarpFile::from_bytes(bytes).ok_or_else(|| Error::Warp("not a WARP file".into()))?;
+        let file =
+            WarpFile::from_bytes(bytes).ok_or_else(|| Error::Warp("not a WARP file".into()))?;
         let mut functions: HashMap<FunctionGUID, Vec<WarpFunction>> = HashMap::new();
         for chunk in &file.chunks {
-            let ChunkKind::Signature(sigs) = &chunk.kind else { continue };
+            let ChunkKind::Signature(sigs) = &chunk.kind else {
+                continue;
+            };
             for f in sigs.functions() {
                 let entry = WarpFunction {
                     name: crate::elf::demangle(&f.symbol.name),
-                    prototype: f.ty.as_ref().and_then(|t| render_function(&f.symbol.name, t)),
+                    prototype: f
+                        .ty
+                        .as_ref()
+                        .and_then(|t| render_function(&f.symbol.name, t)),
                 };
                 let list = functions.entry(f.guid).or_default();
                 if !list.contains(&entry) {
@@ -231,12 +254,21 @@ impl SignatureDb {
                 }
             }
         }
-        Ok(Self { source: source.into(), functions })
+        Ok(Self {
+            source: source.into(),
+            functions,
+        })
     }
 
     pub fn open(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).map_err(|source| Error::Io { path: path.display().to_string(), source })?;
-        let label = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let bytes = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let label = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         Self::from_bytes(label, &bytes)
     }
 
@@ -261,15 +293,26 @@ impl SignatureDb {
         let signer = Signer::new(bin);
         let mut out = Symbols::default();
         for f in &analysis.functions {
-            let Some(guid) = signer.function_guid(f) else { continue };
-            let [first, rest @ ..] = self.get(&guid) else { continue };
+            let Some(guid) = signer.function_guid(f) else {
+                continue;
+            };
+            let [first, rest @ ..] = self.get(&guid) else {
+                continue;
+            };
             if rest.iter().any(|o| o.name != first.name) {
                 continue;
             }
-            let prototype = std::iter::once(first).chain(rest).find_map(|w| w.prototype.clone());
+            let prototype = std::iter::once(first)
+                .chain(rest)
+                .find_map(|w| w.prototype.clone());
             out.functions.insert(
                 f.addr,
-                Sym { name: first.name.clone(), size: f.size, prototype, source: SymbolSource::Warp(self.source.clone()) },
+                Sym {
+                    name: first.name.clone(),
+                    size: f.size,
+                    prototype,
+                    source: SymbolSource::Warp(self.source.clone()),
+                },
             );
         }
         out
@@ -287,7 +330,11 @@ pub fn write(bin: &Binary, analysis: &Analysis, symbols: &Symbols) -> Result<Vec
             let guid = signer.function_guid(analysis.function_at(addr)?)?;
             Some(WarpFn {
                 guid,
-                symbol: Symbol::new(sym.name.clone(), SymbolClass::Function, SymbolModifiers::empty()),
+                symbol: Symbol::new(
+                    sym.name.clone(),
+                    SymbolClass::Function,
+                    SymbolModifiers::empty(),
+                ),
                 ty: None,
                 constraints: HashSet::new(),
                 comments: Vec::new(),
@@ -295,33 +342,53 @@ pub fn write(bin: &Binary, analysis: &Analysis, symbols: &Symbols) -> Result<Vec
             })
         })
         .collect();
-    let chunk = SignatureChunk::new(&functions).ok_or_else(|| Error::Warp("cannot build the signature chunk".into()))?;
+    let chunk = SignatureChunk::new(&functions)
+        .ok_or_else(|| Error::Warp("cannot build the signature chunk".into()))?;
     let (architecture, platform) = match bin.arch {
         Arch::X86_64 => ("x86_64", "linux-x86_64"),
         Arch::Aarch64 => ("aarch64", "linux-aarch64"),
     };
-    let target = Target { architecture: Some(architecture.into()), platform: Some(platform.into()) };
+    let target = Target {
+        architecture: Some(architecture.into()),
+        platform: Some(platform.into()),
+    };
     let chunk = Chunk::new_with_target(ChunkKind::Signature(chunk), CompressionType::None, target);
     Ok(WarpFile::new(WarpFileHeader::new(), vec![chunk]).to_bytes())
 }
 
 /// `ret name(params)` for a WARP function type.
 fn render_function(name: &str, ty: &Type) -> Option<String> {
-    let TypeClass::Function(f) = &ty.class else { return None };
-    let ret = f.out_members.first().map_or_else(|| "void".to_owned(), |m| render_type(&m.ty, 0));
-    let mut params: Vec<String> =
-        f.in_members.iter().map(|m| crate::elf::declare(&render_type(&m.ty, 0), m.name.as_deref().unwrap_or(""))).collect();
+    let TypeClass::Function(f) = &ty.class else {
+        return None;
+    };
+    let ret = f
+        .out_members
+        .first()
+        .map_or_else(|| "void".to_owned(), |m| render_type(&m.ty, 0));
+    let mut params: Vec<String> = f
+        .in_members
+        .iter()
+        .map(|m| crate::elf::declare(&render_type(&m.ty, 0), m.name.as_deref().unwrap_or("")))
+        .collect();
     if params.is_empty() {
         params.push("void".to_owned());
     }
-    Some(format!("{}({})", crate::elf::declare(&ret, &crate::elf::demangle(name)), params.join(", ")))
+    Some(format!(
+        "{}({})",
+        crate::elf::declare(&ret, &crate::elf::demangle(name)),
+        params.join(", ")
+    ))
 }
 
 fn render_type(ty: &Type, depth: u32) -> String {
     if depth > 8 {
         return "...".to_owned();
     }
-    let named = |kw: &str| ty.name.as_ref().map_or_else(|| format!("{kw} {{...}}"), |n| format!("{kw} {n}"));
+    let named = |kw: &str| {
+        ty.name
+            .as_ref()
+            .map_or_else(|| format!("{kw} {{...}}"), |n| format!("{kw} {n}"))
+    };
     match &ty.class {
         TypeClass::Void => "void".into(),
         TypeClass::Boolean(_) => "bool".into(),
@@ -339,7 +406,11 @@ fn render_type(ty: &Type, depth: u32) -> String {
         },
         TypeClass::Pointer(p) => {
             let t = render_type(&p.child_type, depth + 1);
-            if t.ends_with('*') { format!("{t}*") } else { format!("{t} *") }
+            if t.ends_with('*') {
+                format!("{t}*")
+            } else {
+                format!("{t} *")
+            }
         }
         TypeClass::Array(a) => {
             let mut s = render_type(&a.member_type, depth + 1);
@@ -355,10 +426,28 @@ fn render_type(ty: &Type, depth: u32) -> String {
         TypeClass::Union(_) => named("union"),
         TypeClass::Enumeration(_) => named("enum"),
         TypeClass::Function(f) => {
-            let ret = f.out_members.first().map_or_else(|| "void".to_owned(), |m| render_type(&m.ty, depth + 1));
-            let params: Vec<String> = f.in_members.iter().map(|m| render_type(&m.ty, depth + 1)).collect();
-            format!("{ret} ({})", if params.is_empty() { "void".to_owned() } else { params.join(", ") })
+            let ret = f
+                .out_members
+                .first()
+                .map_or_else(|| "void".to_owned(), |m| render_type(&m.ty, depth + 1));
+            let params: Vec<String> = f
+                .in_members
+                .iter()
+                .map(|m| render_type(&m.ty, depth + 1))
+                .collect();
+            format!(
+                "{ret} ({})",
+                if params.is_empty() {
+                    "void".to_owned()
+                } else {
+                    params.join(", ")
+                }
+            )
         }
-        TypeClass::Referrer(r) => r.name.clone().or_else(|| ty.name.clone()).unwrap_or_else(|| "?".into()),
+        TypeClass::Referrer(r) => r
+            .name
+            .clone()
+            .or_else(|| ty.name.clone())
+            .unwrap_or_else(|| "?".into()),
     }
 }

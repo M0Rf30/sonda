@@ -227,7 +227,11 @@ impl Theme {
     }
 
     pub fn toggled(&self) -> Self {
-        if self.dark { Self::light() } else { Self::dark() }
+        if self.dark {
+            Self::light()
+        } else {
+            Self::dark()
+        }
     }
 }
 
@@ -253,7 +257,10 @@ pub const FONT_MONO: &str = "JetBrains Mono";
 pub trait MonoExt: Styled + Sized {
     fn mono(self) -> Self {
         self.font_family(FONT_MONO)
-            .font_features(FontFeatures(Arc::new(vec![("calt".into(), 0), ("zero".into(), 1)])))
+            .font_features(FontFeatures(Arc::new(vec![
+                ("calt".into(), 0),
+                ("zero".into(), 1),
+            ])))
     }
 }
 
@@ -368,14 +375,20 @@ mod tests {
     }
 
     fn parse_color(value: &str, vars: &HashMap<String, String>) -> Option<Rgba> {
-        if let Some(name) = value.strip_prefix("var(--").and_then(|v| v.strip_suffix(')')) {
+        if let Some(name) = value
+            .strip_prefix("var(--")
+            .and_then(|v| v.strip_suffix(')'))
+        {
             return parse_color(vars.get(name)?, vars);
         }
         if let Some(hex) = value.strip_prefix('#') {
             return Some(rgb(u32::from_str_radix(hex, 16).ok()?));
         }
         let args = value.strip_prefix("rgba(")?.strip_suffix(')')?;
-        let p: Vec<f32> = args.split(',').map(|a| a.trim().parse().ok()).collect::<Option<_>>()?;
+        let p: Vec<f32> = args
+            .split(',')
+            .map(|a| a.trim().parse().ok())
+            .collect::<Option<_>>()?;
         let mut c = rgb(((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32);
         c.a = p[3];
         Some(c)
@@ -383,8 +396,11 @@ mod tests {
 
     fn assert_theme(theme: &Theme, vars: &HashMap<String, String>, label: &str) {
         for (name, ours) in theme.colors() {
-            let raw = vars.get(name).unwrap_or_else(|| panic!("{label}: --{name} missing in tokens.css"));
-            let css = parse_color(raw, vars).unwrap_or_else(|| panic!("{label}: cannot parse --{name}: {raw}"));
+            let raw = vars
+                .get(name)
+                .unwrap_or_else(|| panic!("{label}: --{name} missing in tokens.css"));
+            let css = parse_color(raw, vars)
+                .unwrap_or_else(|| panic!("{label}: cannot parse --{name}: {raw}"));
             let close = |a: f32, b: f32| (a - b).abs() < 0.5 / 255.0;
             assert!(
                 close(ours.r, css.r)
@@ -400,7 +416,11 @@ mod tests {
     fn themes_match_tokens_css() {
         let blocks = blocks();
         let find = |sel: &str| -> HashMap<String, String> {
-            blocks.iter().filter(|(s, _)| s.contains(sel)).flat_map(|(_, d)| d.clone()).collect()
+            blocks
+                .iter()
+                .filter(|(s, _)| s.contains(sel))
+                .flat_map(|(_, d)| d.clone())
+                .collect()
         };
         let dark = find("[data-theme=\"dark\"]");
         // Light overrides dark: properties it doesn't set fall through to `:root`.
@@ -412,11 +432,19 @@ mod tests {
 
     #[test]
     fn metrics_match_tokens_css() {
-        let root: HashMap<String, String> =
-            blocks().into_iter().filter(|(s, _)| s == ":root").flat_map(|(_, d)| d).collect();
+        let root: HashMap<String, String> = blocks()
+            .into_iter()
+            .filter(|(s, _)| s == ":root")
+            .flat_map(|(_, d)| d)
+            .collect();
         for &(name, ours) in metric::ALL {
-            let raw = root.get(name).unwrap_or_else(|| panic!("--{name} missing in tokens.css"));
-            let css: f32 = raw.strip_suffix("px").and_then(|v| v.parse().ok()).expect(raw);
+            let raw = root
+                .get(name)
+                .unwrap_or_else(|| panic!("--{name} missing in tokens.css"));
+            let css: f32 = raw
+                .strip_suffix("px")
+                .and_then(|v| v.parse().ok())
+                .expect(raw);
             assert_eq!(ours, css, "--{name}");
         }
     }

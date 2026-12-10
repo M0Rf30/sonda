@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use object::{Architecture, Object, ObjectKind, ObjectSection, ObjectSymbol, ObjectSymbolTable, RelocationFlags};
+use object::{
+    Architecture, Object, ObjectKind, ObjectSection, ObjectSymbol, ObjectSymbolTable,
+    RelocationFlags,
+};
 
 use crate::{Error, Result};
 
@@ -11,6 +14,7 @@ const SHT_NOBITS: u32 = 8;
 const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
+const SHF_TLS: u64 = 0x400;
 
 /// The dynamic relocation types the analysis needs: `(GLOB_DAT, JUMP_SLOT, RELATIVE)`.
 const fn reloc_types(arch: Arch) -> (u32, u32, u32) {
@@ -49,11 +53,28 @@ pub struct Section {
 
 impl Section {
     pub fn contains(&self, addr: u64) -> bool {
-        (self.addr..self.addr + self.size).contains(&addr)
+        addr.checked_sub(self.addr)
+            .is_some_and(|off| off < self.size)
     }
 
+    /// The address after the section; never overflows for sections of a parsed [`Binary`].
     pub fn end(&self) -> u64 {
         self.addr + self.size
+    }
+
+    /// Whether the section's address range does not wrap around and its file bytes (if any) lie
+    /// within a file of `file_len` bytes.
+    fn is_inside(&self, file_len: usize) -> bool {
+        self.addr.checked_add(self.size).is_some()
+            && self.file_range.is_none_or(|(off, len)| {
+                off.checked_add(len)
+                    .is_some_and(|end| end <= file_len as u64)
+            })
+    }
+
+    /// Whether the section holds instructions that are in the file.
+    pub fn is_code(&self) -> bool {
+        self.exec && self.file_range.is_some()
     }
 }
 
@@ -90,8 +111,14 @@ fn unsupported(file: &object::File) -> Error {
 impl Binary {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let data = std::fs::read(path).map_err(|source| Error::Io { path: path.display().to_string(), source })?;
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let data = std::fs::read(path).map_err(|source| Error::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         Self::parse(name, data)
     }
 
@@ -99,7 +126,9 @@ impl Binary {
         let file = object::File::parse(&*data)?;
         let (arch, machine) = match file.architecture() {
             Architecture::X86_64 => (Arch::X86_64, "x86-64"),
-            Architecture::Aarch64 if file.endianness() == object::Endianness::Little => (Arch::Aarch64, "aarch64"),
+            Architecture::Aarch64 if file.endianness() == object::Endianness::Little => {
+                (Arch::Aarch64, "aarch64")
+            }
             _ => return Err(unsupported(&file)),
         };
         if !matches!(file, object::File::Elf64(_)) {
@@ -114,21 +143,32 @@ impl Binary {
         let mut sections: Vec<Section> = file
             .sections()
             .filter_map(|s| {
-                let object::SectionFlags::Elf { sh_type, sh_flags } = s.flags() else { return None };
+                let object::SectionFlags::Elf { sh_type, sh_flags } = s.flags() else {
+                    return None;
+                };
                 let flags = sh_flags.0;
-                if flags & SHF_ALLOC == 0 || s.address() == 0 {
+                let nobits = sh_type.0 == SHT_NOBITS;
+                // `.tbss` is a TLS template: it takes no address space, so its range overlaps
+                // the sections that follow it.
+                if flags & SHF_ALLOC == 0 || s.address() == 0 || (nobits && flags & SHF_TLS != 0) {
                     return None;
                 }
                 Some(Section {
                     name: s.name().unwrap_or("").to_owned(),
                     addr: s.address(),
                     size: s.size(),
-                    file_range: (sh_type.0 != SHT_NOBITS).then(|| s.file_range()).flatten(),
+                    file_range: (!nobits).then(|| s.file_range()).flatten(),
                     exec: flags & SHF_EXECINSTR != 0,
                     write: flags & SHF_WRITE != 0,
                 })
             })
             .collect();
+        if let Some(s) = sections.iter().find(|s| !s.is_inside(data.len())) {
+            return Err(Error::Malformed(format!(
+                "section {} lies outside the address space or the file",
+                s.name
+            )));
+        }
         sections.sort_by_key(|s| s.addr);
 
         let mut jump_slots = BTreeMap::new();
@@ -137,9 +177,13 @@ impl Binary {
         if let Some(relocs) = file.dynamic_relocations() {
             let symbols = file.dynamic_symbol_table();
             for (slot, reloc) in relocs {
-                let RelocationFlags::Elf { r_type } = reloc.flags() else { continue };
+                let RelocationFlags::Elf { r_type } = reloc.flags() else {
+                    continue;
+                };
                 let symbol_name = || {
-                    let object::RelocationTarget::Symbol(ix) = reloc.target() else { return None };
+                    let object::RelocationTarget::Symbol(ix) = reloc.target() else {
+                        return None;
+                    };
                     let sym = symbols.as_ref()?.symbol_by_index(ix).ok()?;
                     Some(sym.name().ok()?.to_owned())
                 };
@@ -186,9 +230,11 @@ impl Binary {
         self.sections.iter().find(|s| s.contains(addr))
     }
 
-    /// The file bytes of `section` (empty for sections without file data).
+    /// The file bytes of `section`, a section of this binary (empty for sections without file data).
     pub fn section_bytes(&self, section: &Section) -> &[u8] {
-        section.file_range.map_or(&[], |(off, len)| &self.data[off as usize..(off + len) as usize])
+        section.file_range.map_or(&[], |(off, len)| {
+            &self.data[off as usize..(off + len) as usize]
+        })
     }
 
     /// The bytes mapped at `addr` up to the end of its section.

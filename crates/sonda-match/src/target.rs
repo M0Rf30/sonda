@@ -241,7 +241,7 @@ struct Scan<'a> {
 }
 
 /// `puts@GLIBC_2.2.5@got` -> `puts`.
-fn base_name(n: &str) -> &str {
+pub(crate) fn base_name(n: &str) -> &str {
     n.split('@').next().unwrap_or(n)
 }
 
@@ -400,10 +400,8 @@ impl Scan<'_> {
                 // blr
                 live[..19].fill(None);
             } else {
-                live[rd] = None;
-                if w & 0x3a00_0000 == 0x2800_0000 {
-                    // ldp/stp: the second register
-                    live[((w >> 10) & 31) as usize] = None;
+                for r in a64_dests(w).into_iter().flatten() {
+                    live[r] = None;
                 }
             }
             *c = out_w.to_le_bytes();
@@ -468,6 +466,65 @@ impl Scan<'_> {
                 base
             }
         }
+    }
+}
+
+/// The general-purpose registers an AArch64 instruction word overwrites: its destination, a
+/// pair's second register, a written-back base. Stores, compares and branches have none, and
+/// the low five bits of those are not a register.
+fn a64_dests(w: u32) -> [Option<usize>; 3] {
+    let rd = (w & 31) as usize;
+    let rn = ((w >> 5) & 31) as usize;
+    let rt2 = ((w >> 10) & 31) as usize;
+    let rs = ((w >> 16) & 31) as usize;
+    let vector = (w >> 26) & 1 == 1;
+    match (w >> 25) & 0xf {
+        // Branches, exceptions and system instructions: only `mrs`/`sysl` write (Rt).
+        0b1010 | 0b1011 => {
+            let reads_system_register = w & 0xffc0_0000 == 0xd500_0000 && (w >> 21) & 1 == 1;
+            [reads_system_register.then_some(rd), None, None]
+        }
+        // Loads and stores.
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => {
+            let (size, opc) = (w >> 30, (w >> 22) & 3);
+            if w & 0x3b00_0000 == 0x1800_0000 {
+                // ldr literal
+                [(!vector).then_some(rd), None, None]
+            } else if w & 0x3a00_0000 == 0x2800_0000 {
+                // ldp/stp: the registers are written by loads; pre/post-index writes the base.
+                let load = (w >> 22) & 1 == 1 && !vector;
+                [
+                    load.then_some(rd),
+                    load.then_some(rt2),
+                    ((w >> 23) & 1 == 1).then_some(rn),
+                ]
+            } else if w & 0x3a00_0000 == 0x3800_0000 {
+                // ldr/str, one register: opc 0 stores, and prfm (size 3, opc 2) writes nothing.
+                let loads = !vector && opc != 0 && !(size == 3 && opc == 2);
+                let indexed = w & 0x0100_0000 == 0 && (w >> 21) & 1 == 0 && (w >> 10) & 1 == 1;
+                [loads.then_some(rd), None, indexed.then_some(rn)]
+            } else {
+                // Exclusives, atomics, acquire/release: the status register may be written too.
+                [Some(rd), Some(rs), None]
+            }
+        }
+        // Data processing, register: conditional compares only set flags (their low bits are nzcv).
+        0b0101 | 0b1101 if w & 0x1fe0_0000 == 0x1a40_0000 => [None; 3],
+        // Scalar and vector FP: Rd is a vector register, but for the moves and conversions to a
+        // general-purpose one.
+        0b0111 | 0b1111 => {
+            let fp_to_int =
+                w & 0x7f20_fc00 == 0x1e20_0000 && matches!((w >> 16) & 7, 0 | 1 | 4 | 5 | 6);
+            let fixed_to_int = w & 0x7f20_0000 == 0x1e00_0000 && matches!((w >> 16) & 7, 0 | 1);
+            let element_to_gpr = matches!(w & 0xbfe0_fc00, 0x0e00_3c00 | 0x0e00_2c00);
+            [
+                (fp_to_int || fixed_to_int || element_to_gpr).then_some(rd),
+                None,
+                None,
+            ]
+        }
+        // Data processing (immediate, register) and anything unallocated.
+        _ => [Some(rd), None, None],
     }
 }
 

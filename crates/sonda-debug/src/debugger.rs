@@ -1,12 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, channel};
 use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
-
+use crate::interrupt::Interrupt;
 use crate::session::{Event, Map, Session};
 use crate::{Error, Result};
 
@@ -22,51 +19,68 @@ pub struct Debugger {
     thread: Option<JoinHandle<()>>,
     pid: i32,
     base: u64,
-    running: Arc<AtomicBool>,
+    intr: Arc<Interrupt>,
 }
 
 impl Debugger {
     /// Spawns the tracer thread and starts the debuggee, stopped at exec.
-    pub fn spawn(path: impl AsRef<Path>, args: &[String], stdin: Option<Vec<u8>>) -> Result<Debugger> {
+    pub fn spawn(
+        path: impl AsRef<Path>,
+        args: &[String],
+        stdin: Option<Vec<u8>>,
+    ) -> Result<Debugger> {
         let path: PathBuf = path.as_ref().to_owned();
         let args = args.to_vec();
         let (tx, rx) = channel::<Job>();
-        let (ready_tx, ready_rx) = channel::<Result<(i32, u64)>>();
-        let thread = std::thread::Builder::new().name("sonda-debug".into()).spawn(move || {
-            let mut session = match Session::spawn(path, &args, stdin) {
-                Ok(s) => s,
-                Err(e) => return drop(ready_tx.send(Err(e))),
-            };
-            let _ = ready_tx.send(Ok((session.pid(), session.base())));
-            while let Ok(job) = rx.recv() {
-                job(&mut session);
-            }
-        })?;
-        let (pid, base) = ready_rx.recv().map_err(|_| Error::Disconnected)??;
+        let (ready_tx, ready_rx) = channel::<Result<(i32, u64, Arc<Interrupt>)>>();
+        let thread = std::thread::Builder::new()
+            .name("sonda-debug".into())
+            .spawn(move || {
+                let mut session = match Session::spawn(path, &args, stdin) {
+                    Ok(s) => s,
+                    Err(e) => return drop(ready_tx.send(Err(e))),
+                };
+                let _ = ready_tx.send(Ok((
+                    session.pid(),
+                    session.base(),
+                    session.interrupt_handle(),
+                )));
+                while let Ok(job) = rx.recv() {
+                    job(&mut session);
+                }
+            })?;
+        let (pid, base, intr) = ready_rx.recv().map_err(|_| Error::Disconnected)??;
         Ok(Debugger {
             tx: Some(tx),
             thread: Some(thread),
             pid,
             base,
-            running: Arc::new(AtomicBool::new(false)),
+            intr,
         })
     }
 
     /// Runs `f` on the tracer thread and returns its result.
-    pub fn with<R: Send + 'static>(&self, f: impl FnOnce(&mut Session) -> R + Send + 'static) -> Result<R> {
+    pub fn with<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Session) -> R + Send + 'static,
+    ) -> Result<R> {
         let (rtx, rrx) = channel();
         let job: Job = Box::new(move |s| {
             let _ = rtx.send(f(s));
         });
-        self.tx.as_ref().ok_or(Error::Disconnected)?.send(job).map_err(|_| Error::Disconnected)?;
+        self.tx
+            .as_ref()
+            .ok_or(Error::Disconnected)?
+            .send(job)
+            .map_err(|_| Error::Disconnected)?;
         rrx.recv().map_err(|_| Error::Disconnected)
     }
 
-    fn resuming(&self, f: impl FnOnce(&mut Session) -> Result<Event> + Send + 'static) -> Result<Event> {
-        self.running.store(true, Ordering::SeqCst);
-        let r = self.with(f);
-        self.running.store(false, Ordering::SeqCst);
-        r?
+    fn resuming(
+        &self,
+        f: impl FnOnce(&mut Session) -> Result<Event> + Send + 'static,
+    ) -> Result<Event> {
+        self.with(f)?
     }
 
     pub fn pid(&self) -> i32 {
@@ -95,12 +109,10 @@ impl Debugger {
     }
 
     /// Interrupts a running `cont`/`finish`/`step_over` from any thread: the
-    /// blocked call returns `Event::Signal("SIGSTOP", pc)`. No-op when stopped.
+    /// blocked call returns `Event::Signal("SIGSTOP", pc)`. No-op when stopped; only the main
+    /// thread is stopped.
     pub fn interrupt(&self) -> Result<()> {
-        if self.running.load(Ordering::SeqCst) {
-            kill(Pid::from_raw(self.pid), Signal::SIGSTOP)?;
-        }
-        Ok(())
+        self.intr.fire()
     }
 
     /// Kills the debuggee (the handle stays usable for `take_output`).
@@ -175,9 +187,7 @@ impl Debugger {
 
 impl Drop for Debugger {
     fn drop(&mut self) {
-        if self.running.load(Ordering::SeqCst) {
-            let _ = kill(Pid::from_raw(self.pid), Signal::SIGKILL);
-        }
+        self.intr.kill_running();
         self.tx = None; // ends the tracer loop; the Session's Drop kills the debuggee
         if let Some(t) = self.thread.take() {
             let _ = t.join();

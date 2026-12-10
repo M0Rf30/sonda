@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter, MemorySizeOptions, OpKind,
-    Register, SymbolResolver, SymbolResult,
+    Code, Decoder, DecoderOptions, FlowControl, Formatter, Instruction, IntelFormatter,
+    MemorySizeOptions, Mnemonic, OpKind, Register, SymbolResolver, SymbolResult,
 };
 
 use crate::arm64;
@@ -25,7 +25,7 @@ pub enum Flow {
     /// Conditional jump to `target`, else falls through.
     Branch(u64),
     Return,
-    /// `ud2`, `hlt`, interrupts, `brk`, `udf`: execution doesn't continue here.
+    /// `ud2`, `int3`, `int1`, `hlt` and AArch64 `brk`, `udf`, `hlt`: execution doesn't continue here.
     Stop,
 }
 
@@ -96,22 +96,49 @@ impl Decoded {
 }
 
 /// Decodes `bytes` mapped at `addr` until they run out (or, on x86-64, stop making sense).
-pub(crate) fn decode<'a>(bin: &'a Binary, bytes: &'a [u8], addr: u64) -> Box<dyn Iterator<Item = Decoded> + 'a> {
+pub(crate) fn decode<'a>(
+    bin: &'a Binary,
+    bytes: &'a [u8],
+    addr: u64,
+) -> Box<dyn Iterator<Item = Decoded> + 'a> {
     match bin.arch {
-        Arch::X86_64 => Box::new(decode_x86(bytes, addr).map(|i| Decoded {
-            ip: i.ip(),
-            len: i.len() as u8,
-            flow: flow_of(&i),
-            mem_ref: mem_ref_of(&i),
-            raw: Raw::X86(i),
-        })),
+        Arch::X86_64 => Box::new(decode_x86(bytes, addr).map(decoded_x86)),
         Arch::Aarch64 => Box::new(arm64::decode(bin, bytes, addr)),
     }
 }
 
+/// Like [`decode`], for listings: on x86-64 every byte that does not start an instruction
+/// becomes a one-byte `db`, so data inside code does not cut the listing short.
+pub(crate) fn decode_listing<'a>(
+    bin: &'a Binary,
+    bytes: &'a [u8],
+    addr: u64,
+) -> Box<dyn Iterator<Item = Decoded> + 'a> {
+    match bin.arch {
+        Arch::X86_64 => Box::new(decode_x86_lossy(bytes, addr).map(decoded_x86)),
+        Arch::Aarch64 => Box::new(arm64::decode(bin, bytes, addr)),
+    }
+}
+
+fn decoded_x86(i: Instruction) -> Decoded {
+    Decoded {
+        ip: i.ip(),
+        len: i.len() as u8,
+        flow: flow_of(&i),
+        mem_ref: mem_ref_of(&i),
+        raw: Raw::X86(i),
+    }
+}
+
 pub(crate) fn flow_of(i: &Instruction) -> Flow {
-    let direct = || matches!(i.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16);
+    let direct = || {
+        matches!(
+            i.op0_kind(),
+            OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16
+        )
+    };
     match i.flow_control() {
+        FlowControl::Next if i.mnemonic() == Mnemonic::Hlt => Flow::Stop,
         FlowControl::Next | FlowControl::XbeginXabortXend => Flow::Next,
         FlowControl::Call => Flow::Call(direct().then(|| i.near_branch_target())),
         FlowControl::IndirectCall => Flow::Call(None),
@@ -120,7 +147,10 @@ pub(crate) fn flow_of(i: &Instruction) -> Flow {
         FlowControl::ConditionalBranch => Flow::Branch(i.near_branch_target()),
         FlowControl::Return => Flow::Return,
         FlowControl::Interrupt | FlowControl::Exception => {
-            if i.mnemonic() == iced_x86::Mnemonic::Int3 || i.mnemonic() == iced_x86::Mnemonic::Ud2 {
+            if matches!(
+                i.mnemonic(),
+                Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Ud0 | Mnemonic::Ud1
+            ) {
                 Flow::Stop
             } else {
                 Flow::Next
@@ -142,7 +172,9 @@ pub(crate) fn address_into(i: &Instruction, reg: Register) -> Option<u64> {
     match i.mnemonic() {
         iced_x86::Mnemonic::Lea => mem_ref_of(i),
         iced_x86::Mnemonic::Mov => match i.op1_kind() {
-            OpKind::Immediate32to64 | OpKind::Immediate64 | OpKind::Immediate32 => Some(i.immediate(1)),
+            OpKind::Immediate32to64 | OpKind::Immediate64 | OpKind::Immediate32 => {
+                Some(i.immediate(1))
+            }
             _ => None,
         },
         _ => None,
@@ -151,18 +183,66 @@ pub(crate) fn address_into(i: &Instruction, reg: Register) -> Option<u64> {
 
 /// Decodes x86-64 `bytes` mapped at `addr` until they run out.
 pub(crate) fn decode_x86(bytes: &[u8], addr: u64) -> impl Iterator<Item = Instruction> + '_ {
-    Decoder::with_ip(64, bytes, addr, DecoderOptions::NONE).into_iter().take_while(|i| !i.is_invalid())
+    Decoder::with_ip(64, bytes, addr, DecoderOptions::NONE)
+        .into_iter()
+        .take_while(|i| !i.is_invalid())
 }
 
-/// Names for exact addresses.
+/// Decodes like [`decode_x86`], but a byte that does not start an instruction is returned as a
+/// one-byte `db` and decoding goes on after it.
+fn decode_x86_lossy(bytes: &[u8], addr: u64) -> impl Iterator<Item = Instruction> + '_ {
+    let mut decoder = Decoder::with_ip(64, bytes, addr, DecoderOptions::NONE);
+    std::iter::from_fn(move || {
+        if !decoder.can_decode() {
+            return None;
+        }
+        let (start, ip) = (decoder.position(), decoder.ip());
+        let i = decoder.decode();
+        if !i.is_invalid() {
+            return Some(i);
+        }
+        decoder
+            .set_position(start + 1)
+            .expect("one byte was available");
+        decoder.set_ip(ip + 1);
+        let mut db = Instruction::default();
+        db.set_code(Code::DeclareByte);
+        db.set_declare_data_len(1);
+        db.set_declare_byte_value(0, bytes[start]);
+        db.set_len(1);
+        db.set_ip(ip);
+        Some(db)
+    })
+}
+
+/// Names for exact addresses, in the operands that hold one: branch targets and memory
+/// operands. An immediate that happens to equal an address stays a number.
 struct Names(Arc<BTreeMap<u64, String>>);
 
 impl SymbolResolver for Names {
     fn symbol(
-        &mut self, _instruction: &Instruction, _operand: u32, _instruction_operand: Option<u32>, address: u64,
+        &mut self,
+        instruction: &Instruction,
+        _operand: u32,
+        instruction_operand: Option<u32>,
+        address: u64,
         _address_size: u32,
     ) -> Option<SymbolResult<'_>> {
-        self.0.get(&address).map(|n| SymbolResult::with_str(address, n.as_str()))
+        let named = match instruction.op_kind(instruction_operand?) {
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => true,
+            OpKind::Memory => {
+                instruction.is_ip_rel_memory_operand()
+                    || (instruction.memory_base() == Register::None
+                        && !matches!(instruction.memory_segment(), Register::FS | Register::GS))
+            }
+            _ => false,
+        };
+        if !named {
+            return None;
+        }
+        self.0
+            .get(&address)
+            .map(|n| SymbolResult::with_str(address, n.as_str()))
     }
 }
 
@@ -174,7 +254,10 @@ pub(crate) struct Printer {
 
 impl Printer {
     pub fn new(names: Arc<BTreeMap<u64, String>>) -> Self {
-        Self { x86: X86Printer::new(names.clone()), a64: arm64::Printer::new(names) }
+        Self {
+            x86: X86Printer::new(names.clone()),
+            a64: arm64::Printer::new(names),
+        }
     }
 
     pub fn insn(&mut self, d: &Decoded, bytes: &[u8]) -> Insn {
@@ -220,5 +303,40 @@ impl X86Printer {
             flow: flow_of(i),
             mem_ref: mem_ref_of(i),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_of(bytes: &[u8], names: &[(u64, &str)]) -> String {
+        let names = Arc::new(names.iter().map(|&(a, n)| (a, n.to_owned())).collect());
+        let i = decode_x86(bytes, 0x1000).next().expect("one instruction");
+        let insn = X86Printer::new(names).insn(&i, bytes);
+        format!("{} {}", insn.mnemonic, insn.operands)
+    }
+
+    #[test]
+    fn names_stand_for_addresses_not_for_constants() {
+        let names = [(0x2004, "NAME")];
+        // call 0x2004
+        assert_eq!(
+            text_of(&[0xe8, 0xff, 0x0f, 0x00, 0x00], &names),
+            "call NAME"
+        );
+        // mov eax,[rip+0xffe] reads 0x2004
+        assert!(text_of(&[0x8b, 0x05, 0xfe, 0x0f, 0x00, 0x00], &names).contains("NAME"));
+        // mov eax,0x2004 and mov rax,0x2004 are numbers
+        assert_eq!(
+            text_of(&[0xb8, 0x04, 0x20, 0x00, 0x00], &names),
+            "mov eax,0x2004"
+        );
+        assert_eq!(
+            text_of(&[0x48, 0xc7, 0xc0, 0x04, 0x20, 0x00, 0x00], &names),
+            "mov rax,0x2004"
+        );
+        // add rax,[rbx+0x2004] is a structure offset
+        assert!(!text_of(&[0x48, 0x03, 0x83, 0x04, 0x20, 0x00, 0x00], &names).contains("NAME"));
     }
 }

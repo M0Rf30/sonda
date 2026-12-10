@@ -243,3 +243,34 @@ fn unresolvable_calls_are_reported() {
     let err = equivalent(&bin, 0x1240, &cand, "f", &[vec![Arg::Int(1)]]).unwrap_err();
     assert!(err.to_string().contains("mystery"), "{err}");
 }
+
+/// `checksum` that also reads a zero-initialised array of `mib` MiB (volatile, so it stays in `.bss`).
+fn checksum_with_bss(mib: usize) -> String {
+    function_source("checksum").replace(
+        "uint32_t h = 5381;",
+        &format!("static volatile char big[{mib} << 20];\n    uint32_t h = 5381 + big[7];"),
+    )
+}
+
+#[test]
+fn zero_initialised_data_of_the_candidate_is_mapped_not_copied() {
+    let (bin, _) = sample();
+    let cand = compile(&checksum_with_bss(16), &CompileOpts::for_func("checksum")).unwrap();
+    let rows = equivalent(&bin, 0x1240, &cand, "checksum", &inputs()).unwrap();
+    assert_eq!(rows.len(), 5);
+    for r in &rows {
+        assert!(r.agrees(), "{r:?}");
+    }
+    assert_eq!(rows[0].cand_ret, 5381);
+}
+
+#[test]
+fn a_candidate_with_huge_zero_initialised_data_is_refused() {
+    let (bin, _) = sample();
+    let cand = compile(&checksum_with_bss(512), &CompileOpts::for_func("checksum")).unwrap();
+    let err = equivalent(&bin, 0x1240, &cand, "checksum", &inputs()).unwrap_err();
+    assert!(
+        matches!(err, sonda_match::Error::Link(ref m) if m.contains("zero-initialised")),
+        "{err}"
+    );
+}

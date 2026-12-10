@@ -4,15 +4,16 @@ A workbench for native binaries, written in Rust on [gpui](https://crates.io/cra
 disassembly, decompiled pseudocode, control-flow graph, emulator, patcher and a ptrace debugger in
 one window. Listing and pseudocode are linked line by line.
 
-![Listing and pseudocode](design/shots/main-dark.png)
+![Listing and pseudocode](design/shots/release-pseudocode.png)
 
 - x86-64 and AArch64 ELF files; functions found from entry points, init arrays, `main`, call targets
   and PLT imports.
 - Pseudocode from the [Kuna](https://github.com/Noelo-Lab/kuna) decompiler, mapped to the
   instructions it came from.
-- Names from symbols, debug info, debuginfod and [WARP](https://github.com/Vector35/warp)
+- Names from symbols, debug info (a local debug file by build-id, else debuginfod; also for
+  stripped libraries that still export symbols) and [WARP](https://github.com/Vector35/warp)
   signatures; export your own names as a WARP file.
-- Graph view, hex view, cross references and a command palette (`Ctrl P`).
+- Graph view, hex view and a command palette (`Ctrl P`) for commands, functions and addresses.
 - Run a function in the emulator without running the program; patch instructions with the
   assembler and save the patched file.
 - A debugger: breakpoints, stepping, registers and memory. Native debugging needs an x86-64
@@ -21,7 +22,7 @@ one window. Listing and pseudocode are linked line by line.
 - Matching decompilation: compile a C candidate and diff it against the original function
   (needs a C compiler on the machine).
 
-![Debugger](design/shots/debug-dark.png)
+![Debugger](design/shots/release-debugger.png)
 
 Press `F1` for the guided tour and `Ctrl O` to open a file.
 
@@ -48,8 +49,11 @@ that `kuna` is on `PATH`, or set `KUNA=/path/to/kuna`. Without Kuna everything b
 works.
 
 The Flatpak can read and write under your home folder (patched copies and match sources are
-written next to the opened file), use the network for debuginfod lookups, and trace the programs
-it starts (`--allow=devel`). Files outside your home open through the file chooser portal.
+written next to the opened file, which the file chooser portal cannot grant for a single file),
+use the network for debuginfod lookups, and trace the programs it starts (`--allow=devel`). Files
+outside your home open through the file chooser portal, but saving a patch next to them does not
+work. Local debug files are looked up in the runtime's `/usr/lib/debug`, not the host's, so
+debug info for host libraries comes from debuginfod.
 The Match tab needs a C compiler, which the Flatpak does not contain.
 
 ## Build

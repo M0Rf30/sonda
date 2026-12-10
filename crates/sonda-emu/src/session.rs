@@ -22,21 +22,28 @@ pub struct EmuSession {
 
 impl EmuSession {
     /// Opens `bin_path`, builds an emulator, adds `breakpoints` and [`start`](Emulator::start)s `func(args)`.
-    pub fn spawn(bin_path: &Path, func: u64, args: Vec<Arg>, breakpoints: Vec<u64>) -> Result<Self> {
+    pub fn spawn(
+        bin_path: &Path,
+        func: u64,
+        args: Vec<Arg>,
+        breakpoints: Vec<u64>,
+    ) -> Result<Self> {
         let path = bin_path.to_owned();
         let (tx, rx) = channel::<Job>();
         let (ready_tx, ready_rx) = channel::<Result<()>>();
         let thread = std::thread::Builder::new()
             .name("sonda-emu".into())
             .spawn(move || {
-                let setup = Binary::open(&path).map_err(|e| Error::Layout(e.to_string())).and_then(|bin| {
-                    let mut emu = Emulator::new(&bin)?;
-                    for b in breakpoints {
-                        emu.add_breakpoint(b);
-                    }
-                    emu.start(func, &args)?;
-                    Ok(emu)
-                });
+                let setup = Binary::open(&path)
+                    .map_err(|e| Error::Layout(e.to_string()))
+                    .and_then(|bin| {
+                        let mut emu = Emulator::new(&bin)?;
+                        for b in breakpoints {
+                            emu.add_breakpoint(b);
+                        }
+                        emu.start(func, &args)?;
+                        Ok(emu)
+                    });
                 let mut emu = match setup {
                     Ok(emu) => {
                         let _ = ready_tx.send(Ok(()));
@@ -53,13 +60,24 @@ impl EmuSession {
             })
             .map_err(|e| Error::Layout(format!("cannot start the emulator thread: {e}")))?;
         ready_rx.recv().map_err(|_| Error::SessionEnded)??;
-        Ok(Self { tx: Mutex::new(Some(tx)), thread: Mutex::new(Some(thread)) })
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            thread: Mutex::new(Some(thread)),
+        })
     }
 
     /// Runs `f` on the emulator thread and returns its result.
-    pub fn with<R: Send + 'static>(&self, f: impl FnOnce(&mut Emulator) -> R + Send + 'static) -> Result<R> {
+    pub fn with<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Emulator) -> R + Send + 'static,
+    ) -> Result<R> {
         let (rtx, rrx) = channel();
-        let tx = self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(Error::SessionEnded)?;
+        let tx = self
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(Error::SessionEnded)?;
         tx.send(Box::new(move |emu| {
             let _ = rtx.send(f(emu));
         }))

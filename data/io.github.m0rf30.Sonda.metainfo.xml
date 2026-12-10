@@ -18,7 +18,7 @@
     <ul>
       <li>Disassembly of x86-64 and AArch64 ELF files, with function discovery and names from symbols, debug info, debuginfod and WARP signatures</li>
       <li>Pseudocode from the Kuna decompiler, linked to the instructions it came from</li>
-      <li>Control-flow graph, hex view, cross references and a command palette</li>
+      <li>Control-flow graph, hex view and a command palette</li>
       <li>Emulation of a function without running the program</li>
       <li>Patching with an assembler, and saving the patched file</li>
       <li>A ptrace debugger with breakpoints, stepping, registers and memory</li>
@@ -28,20 +28,16 @@
   <launchable type="desktop-id">io.github.m0rf30.Sonda.desktop</launchable>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/main-dark.png</image>
+      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/release-pseudocode.png</image>
       <caption>Listing and pseudocode, linked line by line</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/graph-dark.png</image>
-      <caption>The control-flow graph</caption>
-    </screenshot>
-    <screenshot>
-      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/debug-dark.png</image>
+      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/release-debugger.png</image>
       <caption>Debugging a program</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/palette-dark.png</image>
-      <caption>The command palette</caption>
+      <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/release-start.png</image>
+      <caption>The start screen</caption>
     </screenshot>
   </screenshots>
   <url type="homepage">https://github.com/M0Rf30/sonda</url>

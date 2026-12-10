@@ -5197,8 +5197,6 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "log",
- "serde",
- "serde_json",
  "sonda-asm",
  "sonda-core",
  "sonda-debug",
@@ -5214,6 +5212,7 @@ name = "sonda-match"
 version = "0.1.0"
 dependencies = [
  "iced-x86",
+ "libc",
  "objdiff-core",
  "object 0.41.0",
  "sonda-core",
@@ -5233,6 +5232,7 @@ dependencies = [
  "object 0.41.0",
  "rustc-demangle",
  "sonda-core",
+ "tempfile",
  "thiserror 2.0.21",
  "ureq",
  "warp",

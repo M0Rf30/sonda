@@ -25,9 +25,19 @@ fn functions_match_kuna_inventory() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|f| (f["address"].as_u64().unwrap(), f["name"].as_str().unwrap().to_owned(), f["size"].as_u64().unwrap()))
+        .map(|f| {
+            (
+                f["address"].as_u64().unwrap(),
+                f["name"].as_str().unwrap().to_owned(),
+                f["size"].as_u64().unwrap(),
+            )
+        })
         .collect();
-    let ours: Vec<(u64, String, u64)> = a.functions.iter().map(|f| (f.addr, f.name.clone(), f.size)).collect();
+    let ours: Vec<(u64, String, u64)> = a
+        .functions
+        .iter()
+        .map(|f| (f.addr, f.name.clone(), f.size))
+        .collect();
     assert_eq!(ours, kuna);
     assert_eq!(a.function("strlen").unwrap().kind, FunctionKind::Import);
     assert_eq!(a.function("sub_1020").unwrap().kind, FunctionKind::Thunk);
@@ -47,14 +57,39 @@ fn listing_matches_objdump() {
             .iter()
             .map(|i| (i["a"].as_u64().unwrap(), i["m"].as_str().unwrap()))
             .collect();
-        let mine: Vec<(u64, &str)> = ours.insns.iter().map(|i| (i.addr, i.mnemonic.as_str())).collect();
+        let mine: Vec<(u64, &str)> = ours
+            .insns
+            .iter()
+            .map(|i| (i.addr, i.mnemonic.as_str()))
+            .collect();
         assert_eq!(mine, theirs, "{name}");
     }
-    let call = a.function("sub_1380").unwrap().insns.iter().find(|i| i.addr == 0x139c).unwrap();
-    assert_eq!((call.mnemonic.as_str(), call.operands.as_str()), ("call", "sub_1280"));
-    let canary = a.function("sub_1380").unwrap().insns.iter().find(|i| i.addr == 0x1388).unwrap();
+    let call = a
+        .function("sub_1380")
+        .unwrap()
+        .insns
+        .iter()
+        .find(|i| i.addr == 0x139c)
+        .unwrap();
+    assert_eq!(
+        (call.mnemonic.as_str(), call.operands.as_str()),
+        ("call", "sub_1280")
+    );
+    let canary = a
+        .function("sub_1380")
+        .unwrap()
+        .insns
+        .iter()
+        .find(|i| i.addr == 0x1388)
+        .unwrap();
     assert_eq!(canary.operands, "rdi,QWORD PTR fs:[0x28]");
-    let to_plt = a.function("sub_1280").unwrap().insns.iter().find(|i| i.mnemonic == "call").unwrap();
+    let to_plt = a
+        .function("sub_1280")
+        .unwrap()
+        .insns
+        .iter()
+        .find(|i| i.mnemonic == "call")
+        .unwrap();
     assert_eq!(to_plt.operands, "strlen");
 }
 
@@ -65,7 +100,13 @@ fn xrefs_match_objdump() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|x| (x["from"].as_u64().unwrap(), x["to"].as_u64().unwrap(), x["kind"].as_str().unwrap().to_owned()))
+        .map(|x| {
+            (
+                x["from"].as_u64().unwrap(),
+                x["to"].as_u64().unwrap(),
+                x["kind"].as_str().unwrap().to_owned(),
+            )
+        })
         .collect();
     let ours: BTreeSet<(u64, u64, String)> = a
         .xrefs
@@ -86,9 +127,19 @@ fn xrefs_match_objdump() {
 #[test]
 fn file_facts_and_strings() {
     let (bin, a) = load();
-    assert_eq!((bin.format, bin.machine, bin.arch, bin.entry), ("ELF64", "x86-64", Arch::X86_64, 0x1140));
+    assert_eq!(
+        (bin.format, bin.machine, bin.arch, bin.entry),
+        ("ELF64", "x86-64", Arch::X86_64, 0x1140)
+    );
     assert_eq!(a.function_containing(0x13a1).unwrap().name, "sub_1380");
-    let usage = a.strings.iter().find(|s| s.addr == 0x2008).expect("usage string");
+    let usage = a
+        .strings
+        .iter()
+        .find(|s| s.addr == 0x2008)
+        .expect("usage string");
     assert_eq!(usage.text, "usage: %s <user> <XXXX-XXXX-XXXX-XXXX>\n");
-    assert_eq!(a.names.get(&0x2030).map(String::as_str), Some("aInvalidKeyD"));
+    assert_eq!(
+        a.names.get(&0x2030).map(String::as_str),
+        Some("aInvalidKeyD")
+    );
 }

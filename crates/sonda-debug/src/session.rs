@@ -7,6 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
 use nix::errno::Errno;
@@ -19,10 +20,15 @@ use nix::sys::signal::{self, Signal};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
+use crate::interrupt::Interrupt;
 use crate::{Error, Result};
 
 const INT3: u8 = 0xcc;
 const PAGE: u64 = 0x1000;
+/// Most memory one read returns (`read_mem`, `stack`): longer requests are shortened.
+const MAX_READ: usize = 16 << 20;
+/// Largest program header table `load_image` accepts.
+const MAX_PHDRS: usize = 1 << 20;
 
 /// Register names, in the same order as `sonda-emu`'s `regs()`.
 const REG_NAMES: [&str; 18] = [
@@ -89,6 +95,13 @@ impl Map {
     }
 }
 
+/// One look at the main thread's wait status.
+enum Polled {
+    Status(WaitStatus),
+    /// A `SIGSTOP` left over from an interrupt of an earlier resume; already consumed.
+    StaleStop,
+}
+
 enum Stop {
     Exited(i32),
     Signaled(Signal),
@@ -102,6 +115,14 @@ struct Image {
     end: u64,
 }
 
+/// A thread or forked child the debuggee created, traced so that breakpoints do not kill it.
+struct Other {
+    /// A `fork` child (its own address space) rather than a thread of the debuggee.
+    fork: bool,
+    /// Its initial `SIGSTOP` was seen.
+    started: bool,
+}
+
 /// A live, ptrace-attached debuggee. `!Send`: all calls must come from the
 /// thread that created it (use [`crate::Debugger`] to drive one from anywhere).
 pub struct Session {
@@ -111,6 +132,12 @@ pub struct Session {
     mem: File,
     /// Inserted user breakpoints: runtime address -> original byte.
     bps: BTreeMap<u64, u8>,
+    /// Temporary breakpoints inserted for the resume in progress: runtime address -> original byte.
+    temps: BTreeMap<u64, u8>,
+    /// Threads and fork children created by the debuggee. Only the main thread is controlled; the others
+    /// run freely and breakpoints they reach are stepped over without a stop.
+    others: BTreeMap<Pid, Other>,
+    intr: Arc<Interrupt>,
     pending: Option<Signal>,
     stdin: Option<ChildStdin>,
     stdin_buf: Vec<u8>,
@@ -191,8 +218,8 @@ fn load_image(pid: Pid) -> Result<Image> {
     let phoff = u64_at(&hdr, 32);
     let phentsize = u16_at(&hdr, 54) as usize;
     let phnum = u16_at(&hdr, 56) as usize;
-    if phentsize < 56 {
-        return Err(Error::Elf("bad program header size".into()));
+    if phentsize < 56 || phentsize * phnum > MAX_PHDRS {
+        return Err(Error::Elf("bad program header table".into()));
     }
     let mut ph = vec![0u8; phentsize * phnum];
     exe.read_exact_at(&mut ph, phoff)?;
@@ -200,8 +227,12 @@ fn load_image(pid: Pid) -> Result<Image> {
     for p in ph.chunks_exact(phentsize) {
         if u32_at(p, 0) == 1 {
             let (vaddr, memsz) = (u64_at(p, 16), u64_at(p, 40));
+            let seg_end = vaddr
+                .checked_add(memsz)
+                .and_then(|e| e.checked_add(PAGE - 1))
+                .ok_or_else(|| Error::Elf("PT_LOAD segment wraps the address space".into()))?;
             min = min.min(vaddr & !(PAGE - 1));
-            end = end.max((vaddr + memsz).div_ceil(PAGE) * PAGE);
+            end = end.max(seg_end & !(PAGE - 1));
         }
     }
     if min == u64::MAX {
@@ -227,10 +258,18 @@ impl Session {
     /// Starts `path` under ptrace with ASLR disabled and stops at exec.
     /// `stdin` is fed to the debuggee (then closed); `None` gives it `/dev/null`.
     /// stdout/stderr are captured, see [`Session::take_output`].
-    pub fn spawn(path: impl AsRef<Path>, args: &[String], stdin: Option<Vec<u8>>) -> Result<Session> {
+    pub fn spawn(
+        path: impl AsRef<Path>,
+        args: &[String],
+        stdin: Option<Vec<u8>>,
+    ) -> Result<Session> {
         let mut cmd = Command::new(path.as_ref());
         cmd.args(args)
-            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // SAFETY: only raw syscalls (ptrace, personality) run between fork and exec.
@@ -253,12 +292,32 @@ impl Session {
         let stdin_pipe = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let mem = match File::options()
+            .read(true)
+            .write(true)
+            .open(format!("/proc/{pid}/mem"))
+        {
+            Ok(f) => f,
+            Err(e) => {
+                // No Session exists yet to kill the stopped tracee on drop.
+                let _ = signal::kill(pid, Signal::SIGKILL);
+                let _ = waitpid(pid, Some(WaitPidFlag::__WALL));
+                return Err(e.into());
+            }
+        };
         let mut s = Session {
             pid,
             alive: true,
-            image: Image { base: 0, min: 0, end: 0 },
-            mem: File::options().read(true).write(true).open(format!("/proc/{pid}/mem"))?,
+            image: Image {
+                base: 0,
+                min: 0,
+                end: 0,
+            },
+            mem,
             bps: BTreeMap::new(),
+            temps: BTreeMap::new(),
+            others: BTreeMap::new(),
+            intr: Arc::new(Interrupt::default()),
             pending: None,
             stdin: stdin_pipe,
             stdin_buf: stdin.unwrap_or_default(),
@@ -269,7 +328,12 @@ impl Session {
             err_buf: Vec::new(),
             _not_send: PhantomData,
         };
-        ptrace::setoptions(pid, ptrace::Options::PTRACE_O_EXITKILL)?;
+        ptrace::setoptions(
+            pid,
+            ptrace::Options::PTRACE_O_EXITKILL
+                | ptrace::Options::PTRACE_O_TRACECLONE
+                | ptrace::Options::PTRACE_O_TRACEFORK,
+        )?;
         s.image = load_image(pid)?;
         if let Some(f) = &s.stdin {
             set_nonblocking(f)?;
@@ -287,6 +351,10 @@ impl Session {
         self.pid.as_raw()
     }
 
+    pub(crate) fn interrupt_handle(&self) -> Arc<Interrupt> {
+        self.intr.clone()
+    }
+
     /// Load base of the main image (`runtime address = base + file vaddr`; 0 for non-PIE).
     pub fn base(&self) -> u64 {
         self.image.base
@@ -302,13 +370,24 @@ impl Session {
 
     /// File vaddr -> runtime address. Addresses outside the image are absolute.
     fn to_abs(&self, a: u64) -> u64 {
-        if (self.image.min..self.image.end).contains(&a) { a.wrapping_add(self.image.base) } else { a }
+        if (self.image.min..self.image.end).contains(&a) {
+            a.wrapping_add(self.image.base)
+        } else {
+            a
+        }
     }
 
     /// Runtime address -> file vaddr when inside the main image.
     fn to_file(&self, a: u64) -> u64 {
-        let (lo, hi) = (self.image.base + self.image.min, self.image.base + self.image.end);
-        if (lo..hi).contains(&a) { a - self.image.base } else { a }
+        let (lo, hi) = (
+            self.image.base + self.image.min,
+            self.image.base + self.image.end,
+        );
+        if (lo..hi).contains(&a) {
+            a - self.image.base
+        } else {
+            a
+        }
     }
 
     // ---- output ------------------------------------------------------------
@@ -357,22 +436,35 @@ impl Session {
 
     // ---- waiting -----------------------------------------------------------
 
-    fn wait(&mut self) -> Result<Stop> {
+    /// Waits for the main thread to stop or end, servicing the debuggee's other threads and its output
+    /// meanwhile. `step`: the main thread was resumed with a single step (an event stop is resumed the same way).
+    fn wait(&mut self, step: bool) -> Result<Stop> {
         let mut spins = 0u32;
         loop {
-            let st = match waitpid(self.pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
-                Ok(st) => st,
-                Err(Errno::EINTR) => continue,
-                Err(e) => return Err(e.into()),
+            let polled = {
+                let mut g = self.intr.lock();
+                self.poll_main(&mut g)?
+            };
+            let st = match polled {
+                Polled::Status(st) => st,
+                Polled::StaleStop => {
+                    self.resume_main(step)?;
+                    continue;
+                }
             };
             match st {
                 WaitStatus::StillAlive => {
+                    self.service_others()?;
                     if spins < 200 {
                         spins += 1;
                         std::thread::yield_now();
                     } else {
                         self.pump(true);
                     }
+                }
+                WaitStatus::PtraceEvent(_, _, event) => {
+                    self.on_event(self.pid, event)?;
+                    self.resume_main(step)?;
                 }
                 WaitStatus::Stopped(_, sig) => return Ok(Stop::Stopped(sig)),
                 WaitStatus::Exited(_, code) => {
@@ -388,9 +480,158 @@ impl Session {
         }
     }
 
+    /// One non-blocking look at the main thread, under the interrupt lock so a reaped pid is never signalled.
+    fn poll_main(&self, g: &mut crate::interrupt::State) -> Result<Polled> {
+        let st = loop {
+            match waitpid(self.pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
+                Err(Errno::EINTR) => continue,
+                r => break r?,
+            }
+        };
+        match st {
+            WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                g.target = None;
+                g.sent = None;
+            }
+            // A `SIGSTOP` sent for an earlier resume that stopped for another reason first.
+            WaitStatus::Stopped(_, Signal::SIGSTOP) => {
+                if let Some(generation) = g.sent.take()
+                    && generation != g.generation
+                {
+                    return Ok(Polled::StaleStop);
+                }
+            }
+            _ => {}
+        }
+        Ok(Polled::Status(st))
+    }
+
+    /// Resumes the main thread the way the current `wait` was started.
+    fn resume_main(&self, step: bool) -> Result<()> {
+        if step {
+            ptrace::step(self.pid, None)
+        } else {
+            ptrace::cont(self.pid, None)
+        }?;
+        Ok(())
+    }
+
+    /// Resumes the main thread (`step`: for one instruction) and waits for it to stop or end.
+    fn run(&mut self, step: bool, sig: Option<Signal>) -> Result<Stop> {
+        self.intr.arm(self.pid);
+        let go = if step {
+            ptrace::step(self.pid, sig)
+        } else {
+            ptrace::cont(self.pid, sig)
+        };
+        if let Err(e) = go {
+            self.intr.disarm();
+            return Err(e.into());
+        }
+        let stop = self.wait(step);
+        self.intr.disarm();
+        stop
+    }
+
+    /// A `clone`/`fork` stop of `tid`: starts tracking the new task (it stops with `SIGSTOP` on its own).
+    fn on_event(&mut self, tid: Pid, event: i32) -> Result<()> {
+        use ptrace::Event::{PTRACE_EVENT_CLONE, PTRACE_EVENT_FORK};
+        if event == PTRACE_EVENT_CLONE as i32 || event == PTRACE_EVENT_FORK as i32 {
+            let new = Pid::from_raw(ptrace::getevent(tid)? as i32);
+            self.others.insert(
+                new,
+                Other {
+                    fork: event == PTRACE_EVENT_FORK as i32,
+                    started: false,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// The original byte under one of our breakpoints (user or temporary) at `abs`.
+    fn orig_byte(&self, abs: u64) -> Option<u8> {
+        self.bps.get(&abs).or_else(|| self.temps.get(&abs)).copied()
+    }
+
+    /// Handles pending stops of the debuggee's other threads and fork children.
+    fn service_others(&mut self) -> Result<()> {
+        let tids: Vec<Pid> = self.others.keys().copied().collect();
+        for tid in tids {
+            let st = match waitpid(tid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::__WALL)) {
+                Ok(st) => st,
+                Err(Errno::EINTR) => continue,
+                Err(Errno::ECHILD | Errno::ESRCH) => {
+                    self.others.remove(&tid);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match st {
+                WaitStatus::Exited(..) | WaitStatus::Signaled(..) => {
+                    self.others.remove(&tid);
+                }
+                WaitStatus::PtraceEvent(_, _, event) => {
+                    self.on_event(tid, event)?;
+                    let _ = ptrace::cont(tid, None);
+                }
+                WaitStatus::Stopped(_, sig) => self.other_stop(tid, sig),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A stop of a thread or fork child that is not the controlled main thread.
+    fn other_stop(&mut self, tid: Pid, sig: Signal) {
+        let Some(other) = self.others.get_mut(&tid) else {
+            return;
+        };
+        if !other.started && sig == Signal::SIGSTOP {
+            other.started = true;
+            if other.fork {
+                self.release_fork_child(tid);
+            } else {
+                let _ = ptrace::cont(tid, None);
+            }
+            return;
+        }
+        if sig == Signal::SIGTRAP {
+            // One of our breakpoints in this thread: run the original instruction and go on, unreported.
+            if let Ok(mut regs) = ptrace::getregs(tid) {
+                let bp = regs.rip.wrapping_sub(1);
+                if let Some(orig) = self.orig_byte(bp) {
+                    regs.rip = bp;
+                    if ptrace::setregs(tid, regs).is_ok() && self.poke(bp, orig).is_ok() {
+                        if ptrace::step(tid, None).is_ok() {
+                            let _ = waitpid(tid, Some(WaitPidFlag::__WALL));
+                        }
+                        let _ = self.poke(bp, INT3);
+                    }
+                }
+            }
+            let _ = ptrace::cont(tid, None);
+            return;
+        }
+        let _ = ptrace::cont(tid, (sig != Signal::SIGSTOP).then_some(sig));
+    }
+
+    /// A fork child inherited our breakpoint bytes: restore the original code in it and let it go.
+    fn release_fork_child(&mut self, tid: Pid) {
+        if let Ok(mem) = File::options().write(true).open(format!("/proc/{tid}/mem")) {
+            for (&addr, &orig) in self.bps.iter().chain(&self.temps) {
+                let _ = mem.write_all_at(&[orig], addr);
+            }
+        }
+        let _ = ptrace::detach(tid, None);
+        self.others.remove(&tid);
+    }
+
     fn died(&mut self) {
         self.alive = false;
         self.bps.clear();
+        self.temps.clear();
+        self.others.clear();
         self.pending = None;
         self.pump(false);
     }
@@ -427,7 +668,10 @@ impl Session {
     /// Same as [`Session::regs`] but `rip` is the raw runtime address.
     pub fn regs_raw(&self) -> Result<Vec<(&'static str, u64)>> {
         let mut r = self.raw_regs()?;
-        Ok(REG_NAMES.iter().map(|&n| (n, *reg_slot(&mut r, n).expect("known register"))).collect())
+        Ok(REG_NAMES
+            .iter()
+            .map(|&n| (n, *reg_slot(&mut r, n).expect("known register")))
+            .collect())
     }
 
     /// Sets a register by name (case-insensitive). `rip` takes a file vaddr
@@ -436,7 +680,11 @@ impl Session {
         let lower = name.to_ascii_lowercase();
         let mut r = self.raw_regs()?;
         let slot = reg_slot(&mut r, &lower).ok_or_else(|| Error::BadRegister(name.to_owned()))?;
-        *slot = if lower == "rip" { self.to_abs(value) } else { value };
+        *slot = if lower == "rip" {
+            self.to_abs(value)
+        } else {
+            value
+        };
         Ok(ptrace::setregs(self.pid, r)?)
     }
 
@@ -449,10 +697,14 @@ impl Session {
 
     fn read_raw(&self, abs: u64, len: usize) -> Result<Vec<u8>> {
         self.ensure_alive()?;
+        let len = len.min(MAX_READ);
         let mut buf = vec![0u8; len];
         let mut done = 0;
         while done < len {
-            match self.mem.read_at(&mut buf[done..], abs.wrapping_add(done as u64)) {
+            match self
+                .mem
+                .read_at(&mut buf[done..], abs.wrapping_add(done as u64))
+            {
                 Ok(0) => break,
                 Ok(n) => done += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -477,12 +729,14 @@ impl Session {
     }
 
     fn poke(&self, abs: u64, byte: u8) -> Result<()> {
-        self.mem.write_all_at(&[byte], abs).map_err(|_| Error::Mem(abs))
+        self.mem
+            .write_all_at(&[byte], abs)
+            .map_err(|_| Error::Mem(abs))
     }
 
     /// Reads up to `len` bytes at a file vaddr (or absolute address). Inserted
     /// breakpoints are hidden. May return fewer bytes if the range runs into
-    /// unmapped memory; errors only if the first byte is unreadable.
+    /// unmapped memory or exceeds 16 MiB; errors only if the first byte is unreadable.
     pub fn read_mem(&self, addr: u64, len: usize) -> Result<Vec<u8>> {
         self.read_abs(self.to_abs(addr), len)
     }
@@ -493,7 +747,9 @@ impl Session {
         let mut out = Vec::new();
         while out.len() < max {
             let want = (max - out.len()).min(256);
-            let Ok(chunk) = self.read_abs(abs + out.len() as u64, want) else { break };
+            let Ok(chunk) = self.read_abs(abs.wrapping_add(out.len() as u64), want) else {
+                break;
+            };
             if let Some(i) = chunk.iter().position(|&b| b == 0) {
                 out.extend_from_slice(&chunk[..i]);
                 return Ok(String::from_utf8_lossy(&out).into_owned());
@@ -522,19 +778,21 @@ impl Session {
             *orig = buf[i];
             buf[i] = INT3;
         }
-        self.mem.write_all_at(&buf, abs).map_err(|_| Error::Mem(abs))
+        self.mem
+            .write_all_at(&buf, abs)
+            .map_err(|_| Error::Mem(abs))
     }
 
     /// `n` qwords from `rsp`: `(absolute address, value)`. Stops early at unreadable memory.
     pub fn stack(&self, n: usize) -> Result<Vec<(u64, u64)>> {
         let rsp = self.raw_regs()?.rsp;
-        let data = self.read_raw(rsp, n * 8).unwrap_or_default();
+        let data = self.read_raw(rsp, n.saturating_mul(8)).unwrap_or_default();
         Ok(data
             .as_chunks::<8>()
             .0
             .iter()
             .enumerate()
-            .map(|(i, c)| (rsp + i as u64 * 8, u64::from_le_bytes(*c)))
+            .map(|(i, c)| (rsp.wrapping_add(i as u64 * 8), u64::from_le_bytes(*c)))
             .collect())
     }
 
@@ -545,7 +803,10 @@ impl Session {
     pub fn backtrace(&self) -> Result<Vec<u64>> {
         let r = self.raw_regs()?;
         let maps = parse_maps(self.pid)?;
-        let exec = |a: u64| maps.iter().any(|m| m.executable() && (m.start..m.end).contains(&a));
+        let exec = |a: u64| {
+            maps.iter()
+                .any(|m| m.executable() && (m.start..m.end).contains(&a))
+        };
         let mut out = vec![self.to_file(r.rip)];
         let mut rbp = r.rbp;
         for _ in 0..64 {
@@ -633,7 +894,7 @@ impl Session {
             self.poke(pc, orig)?;
         }
         let sig = self.pending.take();
-        let r = ptrace::step(self.pid, sig).map_err(Error::from).and_then(|()| self.wait());
+        let r = self.run(true, sig);
         if lifted.is_some() && self.alive {
             self.poke(pc, INT3)?;
         }
@@ -650,35 +911,35 @@ impl Session {
     /// addresses; reported as `Step`), a signal, or the end of the debuggee.
     fn resume(&mut self, temps: &[u64]) -> Result<Event> {
         self.ensure_alive()?;
-        if self.bps.contains_key(&self.rip_abs()?) {
+        // Step off a breakpoint at `pc`; also off a temporary one, or a step-over at a recursive call
+        // site would re-trigger the breakpoint it just reported.
+        let rip = self.rip_abs()?;
+        if self.bps.contains_key(&rip) || temps.contains(&rip) {
             match self.step_raw()? {
                 Stop::Stopped(Signal::SIGTRAP) => {}
                 other => return self.stop_event(other),
             }
         }
-        let mut inserted: Vec<(u64, u8)> = Vec::new();
         for &t in temps {
-            if self.bps.contains_key(&t) || inserted.iter().any(|&(a, _)| a == t) {
+            if self.bps.contains_key(&t) || self.temps.contains_key(&t) {
                 continue;
             }
-            let placed = self.read_raw(t, 1).and_then(|b| self.poke(t, INT3).map(|()| b[0]));
+            let placed = self
+                .read_raw(t, 1)
+                .and_then(|b| self.poke(t, INT3).map(|()| b[0]));
             match placed {
-                Ok(orig) => inserted.push((t, orig)),
+                Ok(orig) => {
+                    self.temps.insert(t, orig);
+                }
                 Err(e) => {
-                    for (a, o) in inserted {
-                        let _ = self.poke(a, o);
-                    }
+                    self.remove_temps();
                     return Err(e);
                 }
             }
         }
         let sig = self.pending.take();
-        let stop = ptrace::cont(self.pid, sig).map_err(Error::from).and_then(|()| self.wait());
-        if self.alive {
-            for (a, o) in inserted {
-                let _ = self.poke(a, o);
-            }
-        }
+        let stop = self.run(false, sig);
+        self.remove_temps();
         match stop? {
             Stop::Stopped(Signal::SIGTRAP) => {
                 let pc = self.rip_abs()?;
@@ -687,13 +948,27 @@ impl Session {
                 if user || temps.contains(&bp) {
                     self.set_rip_abs(bp)?;
                     let f = self.to_file(bp);
-                    Ok(if user { Event::Breakpoint(f) } else { Event::Step(f) })
+                    Ok(if user {
+                        Event::Breakpoint(f)
+                    } else {
+                        Event::Step(f)
+                    })
                 } else {
                     Ok(Event::Signal(sig_name(Signal::SIGTRAP), self.to_file(pc)))
                 }
             }
             other => self.stop_event(other),
         }
+    }
+
+    /// Takes the temporary breakpoints out again.
+    fn remove_temps(&mut self) {
+        if self.alive {
+            for (&a, &o) in &self.temps {
+                let _ = self.poke(a, o);
+            }
+        }
+        self.temps.clear();
     }
 
     /// Continues until a breakpoint, signal or exit.
@@ -704,7 +979,11 @@ impl Session {
     fn decode_at(&self, abs: u64) -> Result<iced_x86::Instruction> {
         let bytes = self.read_abs(abs, 15)?;
         let insn = Decoder::with_ip(64, &bytes, abs, DecoderOptions::NONE).decode();
-        if insn.is_invalid() { Err(Error::Decode(self.to_file(abs))) } else { Ok(insn) }
+        if insn.is_invalid() {
+            Err(Error::Decode(self.to_file(abs)))
+        } else {
+            Ok(insn)
+        }
     }
 
     /// Like [`Session::step`], but a call is run to completion: a temporary
@@ -734,7 +1013,10 @@ impl Session {
     pub fn finish(&mut self) -> Result<Event> {
         loop {
             let pc = self.rip_abs()?;
-            let flow = self.decode_at(pc).map(|i| i.flow_control()).unwrap_or(FlowControl::Next);
+            let flow = self
+                .decode_at(pc)
+                .map(|i| i.flow_control())
+                .unwrap_or(FlowControl::Next);
             let ev = match flow {
                 FlowControl::Call => self.step_over()?,
                 FlowControl::Return => return self.step(),
@@ -759,7 +1041,7 @@ impl Session {
             Err(e) => return Err(e.into()),
         }
         loop {
-            match self.wait() {
+            match self.wait(false) {
                 Ok(Stop::Stopped(_)) => {
                     let _ = ptrace::cont(self.pid, Signal::SIGKILL);
                 }
