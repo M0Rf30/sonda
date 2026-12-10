@@ -61,6 +61,19 @@
     <control>pointing</control>
   </supports>
   <releases>
+    <release version="0.2.0" date="2026-12-10">
+      <description>
+        <p>Built on the official GPUI, faster and sturdier.</p>
+        <ul>
+          <li>Moved to the official GPUI toolkit, on Wayland and X11</li>
+          <li>Large binaries stay responsive: long lists are virtualized, and analysis, decompiling and saving run in the background</li>
+          <li>Listing, Graph, Hex, Pseudocode, Match and Debug tabs can be clicked</li>
+          <li>The debugger no longer hangs stepping over recursive calls and follows threads and forks</li>
+          <li>Stripped libraries get names from debug files, debuginfod and WARP; prototypes follow types across units</li>
+          <li>Fixes for crashes on malformed files, after patches and in the emulator</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-08">
       <description>
         <p>First release.</p>
