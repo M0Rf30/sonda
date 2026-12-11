@@ -5193,6 +5193,8 @@ dependencies = [
 name = "sonda-gpui"
 version = "0.3.0"
 dependencies = [
+ "ashpd 0.13.13",
+ "futures-util",
  "git2",
  "gpui",
  "gpui_platform",

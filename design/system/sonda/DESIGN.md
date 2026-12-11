@@ -25,6 +25,7 @@ Tokens live in `tokens.css`; both themes define the same roles. Values below are
 | `--surface` | `#16171a` | Panel headers, toolbars, inputs, status bar |
 | `--surface-2` | `#1d1e21` | Row hover, menus, popovers |
 | `--surface-3` | `#26272b` | Pressed, selection when the panel is unfocused |
+| `--titlebar` | `--surface` | Title bar background |
 
 ### Text
 | Token | Dark | Role |
@@ -83,7 +84,7 @@ Numbers in UI tables (sizes, counts, offsets) use `font-variant-numeric: tabular
 ## 4. Component Stylings
 
 ### Window chrome
-Client-side title bar (38px, `--surface`): app mark, open-file tabs, menu, then window controls. Toolbar (34px) with grouped icon buttons: navigation (back/forward), view (listing/graph/pseudocode/hex), debugger (run, pause, step into/over/out, run to cursor), then a search field that opens the command palette. Under the toolbar the overview band (10px), full width.
+Client-side title bar (40px, `--titlebar`, which is `--surface` unless the system palette says otherwise): app mark, open-file tabs, menu, then window controls. Toolbar (34px) with grouped icon buttons: navigation (back/forward), view (listing/graph/pseudocode/hex), debugger (run, pause, step into/over/out, run to cursor), then a search field that opens the command palette. Under the toolbar the overview band (10px), full width.
 
 ### Panels
 Body `--panel`; header 28px `--surface` with tabs; 1px `--border-soft` separators; 4px drag handles that show `--border-strong` on hover. No rounded panels; the window is a grid.
@@ -92,13 +93,13 @@ Body `--panel`; header 28px `--surface` with tabs; 1px `--border-soft` separator
 12px weight 510, `--muted`; active tab `--fg` with a 2px `--accent` bar at the bottom. Close button only on hover or when the tab is active.
 
 ### Buttons
-- **Icon button** (toolbar): 26×26, transparent, radius 5px, icon 16px 1.5px stroke `currentColor`, hover `--surface-2`, pressed `--surface-3`, toggled-on `--accent-tint` with `--accent-fg` icon. Tooltip shows the name and the key.
-- **Ghost button:** `rgba(255,255,255,0.02)` bg, 1px `--border`, radius 5px, 12px 510.
+- **Icon button** (toolbar): 26×26, transparent, radius 6px, icon 16px 1.5px stroke `currentColor`, hover `--surface-2`, pressed `--surface-3`, toggled-on `--accent-tint` with `--accent-fg` icon. Tooltip shows the name and the key.
+- **Ghost button:** `rgba(255,255,255,0.02)` bg, 1px `--border`, radius 6px, 12px 510.
 - **Primary button:** `--accent` bg, `--accent-on` text. One per dialog at most.
 - **Danger button:** ghost with `--danger` text; filled `--danger` only for irreversible actions.
 
 ### Inputs
-28px high, `--surface` bg, 1px `--border`, radius 5px; focus: `--focus-ring`. Mono inputs for addresses, expressions, types.
+28px high, `--surface` bg, 1px `--border`, radius 6px; focus: `--focus-ring`. Mono inputs for addresses, expressions, types.
 
 ### Lists and tables
 24px rows, 12px text; hover `--surface-2`; selection `--accent-tint-2` when focused, `--surface-3` when not. Column headers 11px 510 `--muted`, sortable with a chevron.
@@ -117,10 +118,10 @@ Basic block = `--panel` box, 1px `--border`, radius 4px, header strip with the b
 `--surface-2` bg, radius 8px (menus) / 12px (palette, dialogs), `--elev-popover`. Backdrop `--overlay` only for modal dialogs; the palette does not dim the window. Menu items 26px, shortcut right-aligned as `kbd`.
 
 ### kbd
-10px Inter 510, `--muted`, 1px `--border`, radius 3px, padding 0 4px, bg `--surface`.
+10px Inter 510, `--muted`, 1px `--border`, radius 4px, padding 0 4px, bg `--surface`.
 
 ### Badges
-10px 510 uppercase, radius 3px, tinted bg of the semantic colour with the solid colour as text: `LIB`, `THUNK`, `IMPORT`, `NORET`, `AI`.
+10px 510 uppercase, radius 4px, tinted bg of the semantic colour with the solid colour as text: `LIB`, `THUNK`, `IMPORT`, `NORET`, `AI`.
 
 ### Icons
 Monoline, 16px grid, 1.5px stroke, `currentColor`, square caps. Lucide-compatible shapes; no emoji anywhere.
@@ -131,7 +132,7 @@ The default layout (1440×900):
 
 | Region | Size | Content |
 |---|---|---|
-| Title bar + toolbar + band | 38 + 34 + 10px | |
+| Title bar + toolbar + band | 40 + 34 + 10px | |
 | Left | 240px (160–480) | Functions (filter, kind badges, size), Names, Segments |
 | Center | flexible | Tabs: Listing · Pseudocode · Graph · Hex; Shift+F5 splits listing ‖ pseudocode |
 | Right | 300px (220–520), collapsible | Xrefs · Strings · Imports · Exports · Info; in a debug session: Registers above Stack |

@@ -24,6 +24,7 @@
   --surface:     #16171a;   /* panel headers, toolbars, inputs */
   --surface-2:   #1d1e21;   /* hover rows, popovers, menus */
   --surface-3:   #26272b;   /* pressed, selected-unfocused */
+  --titlebar:    var(--surface);   /* client-side title bar */
   --overlay:     rgba(0, 0, 0, 0.62);
 
   /* ─── Foreground ───────────────────────────────────────────────── */
@@ -181,7 +182,7 @@
   /* ─── Metrics ──────────────────────────────────────────────────── */
   --row-code:   20px;   /* listing / pseudocode / hex line */
   --row-list:   24px;   /* function list, tables */
-  --h-titlebar: 38px;   /* window title + tabs + menu */
+  --h-titlebar: 40px;   /* window title + tabs + menu */
   --h-toolbar:  34px;
   --h-panelhd:  28px;   /* panel header with tabs */
   --h-status:   24px;
@@ -196,8 +197,8 @@
   --space-6: 24px;
   --space-8: 32px;
 
-  --radius-xs:   3px;   /* kbd, badges */
-  --radius-sm:   5px;   /* buttons, inputs, tabs */
+  --radius-xs:   4px;   /* kbd, badges */
+  --radius-sm:   6px;   /* buttons, inputs, tabs */
   --radius-md:   8px;   /* popovers, menus */
   --radius-lg:   12px;  /* dialogs, palette */
   --radius-pill: 9999px;
