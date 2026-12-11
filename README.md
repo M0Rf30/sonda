@@ -31,14 +31,14 @@ Press `F1` for the guided tour and `Ctrl O` to open a file.
 Flatpak, which includes Kuna:
 
 ```sh
-flatpak install --user https://m0rf30.github.io/flatpak/io.github.m0rf30.Sonda.flatpakref
+flatpak install --user https://m0rf30.github.io/flatpak/io.github.m0rf30.sonda.flatpakref
 ```
 
 or add the [M0Rf30 repository](https://github.com/M0Rf30/flatpak) once:
 
 ```sh
 flatpak remote-add --user --if-not-exists m0rf30 https://m0rf30.github.io/flatpak/m0rf30.flatpakrepo
-flatpak install --user m0rf30 io.github.m0rf30.Sonda
+flatpak install --user m0rf30 io.github.m0rf30.sonda
 ```
 
 Each [release](https://github.com/M0Rf30/sonda/releases) also carries single-file `.flatpak`
@@ -60,7 +60,7 @@ The Match tab needs a C compiler, which the Flatpak does not contain.
 
 ```sh
 cargo run --release -p sonda-gpui -- path/to/binary     # no argument: start screen with Ctrl O
-flatpak-builder --user --install --force-clean build packaging/io.github.m0rf30.Sonda.yml
+flatpak-builder --user --install --force-clean build packaging/io.github.m0rf30.sonda.yml
 ```
 
 Building needs cmake and a C++ compiler (unicorn and keystone) plus the gpui system libraries

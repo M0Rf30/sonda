@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.m0rf30.Sonda</id>
+  <id>io.github.m0rf30.sonda</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT OR Apache-2.0</project_license>
   <name>sonda</name>
@@ -25,7 +25,7 @@
       <li>Matching decompilation: compile a C candidate and diff it against the original function</li>
     </ul>
   </description>
-  <launchable type="desktop-id">io.github.m0rf30.Sonda.desktop</launchable>
+  <launchable type="desktop-id">io.github.m0rf30.sonda.desktop</launchable>
   <screenshots>
     <screenshot type="default">
       <image>https://raw.githubusercontent.com/M0Rf30/sonda/main/design/shots/release-pseudocode.png</image>
