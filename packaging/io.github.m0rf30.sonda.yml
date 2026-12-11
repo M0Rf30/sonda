@@ -1,10 +1,10 @@
 # Repackages the released Linux binaries (the same tarballs as the Linux tarball downloads).
-# Build: flatpak-builder --user --install --force-clean build-dir packaging/io.github.m0rf30.Sonda.yml
+# Build: flatpak-builder --user --install --force-clean build-dir packaging/io.github.m0rf30.sonda.yml
 # Needs the org.freedesktop.Platform and Sdk 25.08 flatpaks.
 # To pick up a new release, update the version in both sonda URLs and the two sha256 values (from
 # the release's .sha256 files). The release workflow builds its bundles from the tarballs it has
 # just built and swaps these two sources for them, so it needs no edit.
-app-id: io.github.m0rf30.Sonda
+app-id: io.github.m0rf30.sonda
 runtime: org.freedesktop.Platform
 runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
@@ -62,12 +62,12 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 sonda -t /app/bin
-      - install -Dm644 data/io.github.m0rf30.Sonda.desktop -t /app/share/applications
-      - install -Dm644 data/io.github.m0rf30.Sonda.metainfo.xml -t /app/share/metainfo
-      - install -Dm644 data/icons/hicolor/scalable/apps/io.github.m0rf30.Sonda.svg -t /app/share/icons/hicolor/scalable/apps
+      - install -Dm644 data/io.github.m0rf30.sonda.desktop -t /app/share/applications
+      - install -Dm644 data/io.github.m0rf30.sonda.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 data/icons/hicolor/scalable/apps/io.github.m0rf30.sonda.svg -t /app/share/icons/hicolor/scalable/apps
       - install -Dm644 sample/licchk sample/licchk.stripped sample/licchk.c -t /app/share/sonda/sample
       - chmod 755 /app/share/sonda/sample/licchk /app/share/sonda/sample/licchk.stripped
-      - install -Dm644 LICENSE-MIT LICENSE-APACHE -t /app/share/licenses/io.github.m0rf30.Sonda
+      - install -Dm644 LICENSE-MIT LICENSE-APACHE -t /app/share/licenses/io.github.m0rf30.sonda
     sources:
       - type: archive
         url: https://github.com/M0Rf30/sonda/releases/download/0.1.0/sonda-0.1.0-x86_64-unknown-linux-gnu.tar.gz

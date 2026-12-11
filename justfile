@@ -1,7 +1,7 @@
 # Name of the application's binary.
 name := 'sonda'
 # The unique ID of the application.
-appid := 'io.github.m0rf30.Sonda'
+appid := 'io.github.m0rf30.sonda'
 
 # Path to root file system, which defaults to `/`.
 rootdir := ''
