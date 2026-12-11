@@ -56,7 +56,7 @@ fn main() {
                 cx,
             ))),
             window_min_size: Some(size(px(800.0), px(480.0))),
-            app_id: Some("io.github.m0rf30.Sonda".into()),
+            app_id: Some("io.github.m0rf30.sonda".into()),
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
