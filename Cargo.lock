@@ -5141,7 +5141,7 @@ dependencies = [
 
 [[package]]
 name = "sonda-asm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hexpatch-keystone",
  "sonda-core",
@@ -5151,7 +5151,7 @@ dependencies = [
 
 [[package]]
 name = "sonda-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "decoderant-a64",
  "iced-x86",
@@ -5162,7 +5162,7 @@ dependencies = [
 
 [[package]]
 name = "sonda-debug"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iced-x86",
  "nix",
@@ -5171,7 +5171,7 @@ dependencies = [
 
 [[package]]
 name = "sonda-decomp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5180,7 +5180,7 @@ dependencies = [
 
 [[package]]
 name = "sonda-emu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iced-x86",
  "object 0.41.0",
@@ -5191,7 +5191,7 @@ dependencies = [
 
 [[package]]
 name = "sonda-gpui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "git2",
  "gpui",
@@ -5209,7 +5209,7 @@ dependencies = [
 
 [[package]]
 name = "sonda-match"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "iced-x86",
  "libc",
@@ -5223,7 +5223,7 @@ dependencies = [
 
 [[package]]
 name = "sonda-symbols"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpp_demangle 0.6.0",
  "gimli",
