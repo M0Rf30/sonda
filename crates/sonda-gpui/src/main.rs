@@ -5,6 +5,7 @@
 mod app;
 mod fonts;
 mod syntax;
+mod system_look;
 // The whole token set mirrors tokens.css; screens pick roles up as they are ported.
 #[allow(dead_code)]
 mod theme;
@@ -16,8 +17,6 @@ use gpui::{
 };
 use gpui_platform::application;
 use tracing_subscriber::EnvFilter;
-
-use crate::theme::Theme;
 
 fn main() {
     tracing_subscriber::fmt()
@@ -31,11 +30,13 @@ fn main() {
 
     application().run(move |cx: &mut App| {
         fonts::install(cx);
-        let theme = match std::env::var("SONDA_THEME").as_deref() {
-            Ok("light") => Theme::light(),
-            _ => Theme::dark(),
+        // `SONDA_THEME=light|dark` pins a built-in theme; otherwise the desktop's look.
+        let explicit = match std::env::var("SONDA_THEME").as_deref() {
+            Ok("light") => Some(false),
+            Ok("dark") => Some(true),
+            _ => None,
         };
-        cx.set_global(theme);
+        system_look::init(explicit, cx);
         workbench::bind_keys(cx);
         cx.on_action(|_: &workbench::Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| {

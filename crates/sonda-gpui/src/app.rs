@@ -11,7 +11,7 @@ use gpui::{
 };
 use sonda_decomp::Kuna;
 
-use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
+use crate::theme::{MonoExt, Theme, ThemeExt, font_ui, metric as mt, weight};
 use crate::workbench::{OpenFile, OpenSample, Workbench, open_binary, u};
 
 pub struct Root {
@@ -412,7 +412,7 @@ impl Render for Root {
             .size_full()
             .relative()
             .bg(t.bg)
-            .font_family(FONT_UI)
+            .font_family(font_ui())
             .text_size(u(mt::TEXT_BASE))
             .text_color(t.fg_2)
             .on_action(cx.listener(|this, _: &OpenFile, window, cx| this.choose(window, cx)))
@@ -442,7 +442,7 @@ impl Render for Root {
                 root.child(workbench.clone()).children(toast)
             }
             None => {
-                window.set_rem_size(gpui::px(16.0));
+                window.set_rem_size(gpui::px(16.0 * cx.text_scale_factor()));
                 root.track_focus(&self.focus)
                     .key_context("Start")
                     .child(self.start(&t, cx))

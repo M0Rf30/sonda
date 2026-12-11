@@ -27,3 +27,8 @@ git2 = { version = "0.21.0", default-features = false, features = ["vendored-lib
 # The native debugger drives x86-64 registers and breakpoints; other hosts debug in the emulator.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 sonda-debug = { path = "../sonda-debug" }
+
+# The system's look comes from the Settings portal (Linux only), over the same D-Bus stack as gpui's.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+futures-util = { version = "0.3", default-features = false }

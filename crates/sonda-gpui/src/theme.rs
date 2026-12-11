@@ -3,9 +3,9 @@
 //! Every colour custom property has a field of the same name in snake_case; the test at the
 //! bottom parses `tokens.css` and fails when the two drift apart.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
-use gpui::{App, FontFeatures, FontWeight, Global, Rgba, Styled, rgb};
+use gpui::{App, FontFeatures, FontWeight, Global, Rgba, SharedString, Styled, rgb};
 
 /// `rgba(r, g, b, alpha)` from CSS, with the channels as one `0xRRGGBB`.
 fn rgba(hex: u32, alpha: f32) -> Rgba {
@@ -41,6 +41,8 @@ tokens! {
     surface_2 = "surface-2",
     /// Pressed, selected-unfocused.
     surface_3 = "surface-3",
+    /// Title bar.
+    titlebar = "titlebar",
     /// Scrim behind modal dialogs.
     overlay = "overlay",
     /// Primary text, flow mnemonics.
@@ -116,6 +118,7 @@ impl Theme {
             surface: rgb(0x16171a),
             surface_2: rgb(0x1d1e21),
             surface_3: rgb(0x26272b),
+            titlebar: rgb(0x16171a),
             overlay: rgba(0x000000, 0.62),
             fg,
             fg_2,
@@ -176,6 +179,7 @@ impl Theme {
             surface: rgb(0xf6f7f8),
             surface_2: rgb(0xeef0f2),
             surface_3: rgb(0xe3e6ea),
+            titlebar: rgb(0xf6f7f8),
             overlay: rgba(0x14161a, 0.32),
             fg,
             fg_2,
@@ -225,14 +229,6 @@ impl Theme {
             band_ext: rgb(0x9a7ad6),
         }
     }
-
-    pub fn toggled(&self) -> Self {
-        if self.dark {
-            Self::light()
-        } else {
-            Self::dark()
-        }
-    }
 }
 
 impl Global for Theme {}
@@ -248,15 +244,37 @@ impl ThemeExt for App {
     }
 }
 
-/// Font families, registered in `fonts.rs`.
+/// The bundled font families, registered in `fonts.rs`.
 pub const FONT_UI: &str = "Inter Variable";
 pub const FONT_MONO: &str = "JetBrains Mono";
 
-/// Code text (`--font-mono` with `--mono-features`): JetBrains Mono, no ligatures (`!=` stays
-/// two glyphs), slashed zero.
+/// The system's UI and monospace families when they are installed and usable
+/// (`system_look::apply_fonts`); `None` keeps the bundled ones.
+static SYSTEM_UI: RwLock<Option<SharedString>> = RwLock::new(None);
+static SYSTEM_MONO: RwLock<Option<SharedString>> = RwLock::new(None);
+
+pub fn set_system_fonts(ui: Option<SharedString>, mono: Option<SharedString>) {
+    *SYSTEM_UI.write().unwrap_or_else(|e| e.into_inner()) = ui;
+    *SYSTEM_MONO.write().unwrap_or_else(|e| e.into_inner()) = mono;
+}
+
+/// The family of UI text.
+pub fn font_ui() -> SharedString {
+    let system = SYSTEM_UI.read().unwrap_or_else(|e| e.into_inner());
+    system.clone().unwrap_or_else(|| FONT_UI.into())
+}
+
+/// The family of code text.
+pub fn font_mono() -> SharedString {
+    let system = SYSTEM_MONO.read().unwrap_or_else(|e| e.into_inner());
+    system.clone().unwrap_or_else(|| FONT_MONO.into())
+}
+
+/// Code text (`--font-mono` with `--mono-features`): JetBrains Mono (or the system's monospace
+/// font), no ligatures (`!=` stays two glyphs), slashed zero.
 pub trait MonoExt: Styled + Sized {
     fn mono(self) -> Self {
-        self.font_family(FONT_MONO)
+        self.font_family(font_mono())
             .font_features(FontFeatures(Arc::new(vec![
                 ("calt".into(), 0),
                 ("zero".into(), 1),
@@ -287,7 +305,7 @@ pub mod metric {
 
     pub const ROW_CODE: f32 = 20.0;
     pub const ROW_LIST: f32 = 24.0;
-    pub const H_TITLEBAR: f32 = 38.0;
+    pub const H_TITLEBAR: f32 = 40.0;
     pub const H_TOOLBAR: f32 = 34.0;
     pub const H_PANELHD: f32 = 28.0;
     pub const H_STATUS: f32 = 24.0;
@@ -302,8 +320,8 @@ pub mod metric {
     pub const SPACE_6: f32 = 24.0;
     pub const SPACE_8: f32 = 32.0;
 
-    pub const RADIUS_XS: f32 = 3.0;
-    pub const RADIUS_SM: f32 = 5.0;
+    pub const RADIUS_XS: f32 = 4.0;
+    pub const RADIUS_SM: f32 = 6.0;
     pub const RADIUS_MD: f32 = 8.0;
     pub const RADIUS_LG: f32 = 12.0;
 

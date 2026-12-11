@@ -13,7 +13,8 @@ use gpui::{
 use sonda_core::{Analysis, Binary, EdgeKind, Function, FunctionKind, Insn, Patch};
 
 use crate::syntax::{self, Role, Spans};
-use crate::theme::{FONT_UI, MonoExt, Theme, ThemeExt, metric as mt, weight};
+use crate::system_look;
+use crate::theme::{MonoExt, Theme, ThemeExt, font_ui, metric as mt, weight};
 use crate::tour::{Did, Panel, Tour};
 use sonda_decomp::{Cancel, DECOMPILE_TIMEOUT, Decompiled, Kuna, Pseudocode};
 use sonda_symbols::{SymbolSource, Symbols};
@@ -142,7 +143,8 @@ pub struct Workbench {
     symbols: SymState,
     /// The Match tab: the C source being matched against the current function.
     matching: Option<Matching>,
-    /// UI scale: every dimension is in rems of 16px × `scale` (Ctrl =/-/0).
+    /// The user's zoom (Ctrl =/-/0): every dimension is in rems of 16px × `scale` × the
+    /// system's text scale (`App::text_scale_factor`).
     scale: f32,
     debug: Option<Debug>,
     breakpoints: BTreeSet<u64>,
@@ -2335,7 +2337,7 @@ impl Workbench {
                 .px(u(mt::SPACE_3))
                 .pt(u(mt::SPACE_3))
                 .pb(u(mt::SPACE_1))
-                .font_family(FONT_UI)
+                .font_family(font_ui())
                 .text_size(u(mt::TEXT_XS))
                 .text_color(t.muted)
                 .child(title)
@@ -2424,7 +2426,7 @@ impl Workbench {
                     .py(u(mt::SPACE_2))
                     .border_b_1()
                     .border_color(t.border)
-                    .font_family(FONT_UI)
+                    .font_family(font_ui())
                     .text_size(u(mt::TEXT_SM))
                     .text_color(if d.exited { t.muted } else { t.fg })
                     .child(format!("{} · {} · {}", self.bin.name, d.dbg.label(), d.status)),
@@ -2448,7 +2450,7 @@ impl Workbench {
                 div()
                     .px(u(mt::SPACE_3))
                     .py(u(mt::SPACE_3))
-                    .font_family(FONT_UI)
+                    .font_family(font_ui())
                     .text_size(u(mt::TEXT_XS))
                     .text_color(t.muted)
                     .child("F5 continue · F10 step over · F11 step into · Shift F11 step out · F9 breakpoint · Shift F5 stop"),
@@ -3138,7 +3140,7 @@ impl Workbench {
             .items_center()
             .gap(u(mt::SPACE_4))
             .px(u(mt::SPACE_3))
-            .bg(t.surface)
+            .bg(t.titlebar)
             .border_b_1()
             .border_color(t.border)
             .child(
@@ -3644,7 +3646,7 @@ impl Workbench {
             return div().id("graph").flex_1();
         };
         let margin = mt::SPACE_4;
-        let scale = self.scale;
+        let scale = self.scale * cx.text_scale_factor();
         let edges: Vec<(Vec<(f32, f32)>, Rgba)> = l
             .edges
             .iter()
@@ -4163,7 +4165,7 @@ impl Drop for Workbench {
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = *cx.theme();
-        window.set_rem_size(px(16.0 * self.scale));
+        window.set_rem_size(px(16.0 * self.scale * cx.text_scale_factor()));
         self.ensure_pseudo_cache();
         self.ensure_layout();
         div()
@@ -4239,9 +4241,9 @@ impl Render for Workbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|_, _: &ToggleTheme, _, cx| {
-                let next = cx.theme().toggled();
-                cx.set_global(next);
-                cx.notify();
+                // An explicit choice: the built-in theme of the other scheme.
+                let dark = !cx.theme().dark;
+                system_look::choose(Some(dark), cx);
             }))
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| {
                 this.step(1);
@@ -4306,7 +4308,7 @@ impl Render for Workbench {
             .flex()
             .flex_col()
             .bg(t.bg)
-            .font_family(FONT_UI)
+            .font_family(font_ui())
             .text_size(u(mt::TEXT_BASE))
             .text_color(t.fg_2)
             .child(self.titlebar(&t, cx))
